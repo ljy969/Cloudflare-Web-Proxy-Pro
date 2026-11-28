@@ -9,6 +9,14 @@
 
 [English](#english) | 简体中文
 
+> **v2.2 更新（修复「回到主页被劫持」）**
+>
+> 1. 根路径 `/` 恒定展示代理首页：此前访问过任意网站后，`wp_last` cookie 会把根路径
+>    重定向到最近访问的站点，导致在地址栏输入代理域名永远打不开首页，只能手动删 Cookie；
+> 2. 首页新增「继续上次访问」快捷入口（读取 `wp_last` 展示最近站点，一键返回）；
+> 3. `wp_last` 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发）；
+> 4. hook 端裸路径改按当前页面目标站解析，多标签下不再被其他标签页的 `wp_last` 带偏。
+
 > **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
 >
 > 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
@@ -18,8 +26,8 @@
 > 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
 >    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
 > 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
-> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；`/` 带 wp_last 时直接代理到最近站点，
->    代理首页固定入口 `/__wp/home`
+> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；v2.2 起根路径恒定展示代理首页，
+>    `/__wp/home` 保留为固定入口
 
 ---
 
@@ -42,7 +50,7 @@
 - **边缘缓存**：静态资源（css/js/图片/字体/媒体）启用 Cloudflare 缓存，缓解 Wikipedia 等按 IP 限流的目标站压力
 - **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
 - **双模式 URL**：入口同时支持 `/p/https://example.com` 与 `/p/https%3A%2F%2Fexample.com`（重写输出统一为编码式，杜绝嵌套参数歧义）；同时兼容原版 `/?url=` 与 `/https://...` 入口
-- **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；`/` 带 wp_last 时直接代理到最近站点，代理首页固定入口 `/__wp/home`
+- **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；根路径 `/` 恒定展示代理首页（v2.2 修复，不再被 `wp_last` 劫持），`/__wp/home` 保留为固定入口，首页提供「继续上次访问」快捷链接
 - **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
 - **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
 
@@ -124,14 +132,14 @@ npm run dev                        # http://localhost:8787
 python3 test/test_proxy.py
 
 # Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 29 项
+node test/unit.test.mjs            # 40 项（含 v2.2 回归用例）
 ```
 
 测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
 `<base>` 重写、srcset、CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
 Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
 Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
-`wp_last` 裸路径与裸根路径兜底、`/__wp/home` 固定入口、WebSocket 101 握手等。
+`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手等。
 
 ## 站点兼容性说明（v2.1 实测）
 
@@ -184,7 +192,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.1) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.2) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
 
 - Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
 - Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
@@ -193,7 +201,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 - UA passthrough, real-page Referer restoration, Origin spoofing for mutating requests, `Sec-Fetch-*` stripping
 - Edge caching for static assets to ease IP rate-limiting (Wikipedia)
 - Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
-- Bare-path fallback via the `wp_last` cookie (navigation-only updates); `/` with `wp_last` serves the last visited site, proxy home lives at `/__wp/home`
+- Bare-path fallback via the `wp_last` cookie (navigation-only updates, non-root paths only); the root `/` always serves the proxy home (v2.2 fix) with a "resume last visit" shortcut, and `/__wp/home` remains a fixed entry
 - `document.URL` / `documentURI` / `baseURI` spoofed to the target URL
 
 ```bash
