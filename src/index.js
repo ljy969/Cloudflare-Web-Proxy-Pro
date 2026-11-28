@@ -1,5 +1,6 @@
 const PREFIX = '/p/';            // 代理路径前缀
 const HOOK_PATH = '/__wp/hook.js';
+const HOOK_VER = '2.3';           // hook 内容变更时递增，用于击穿浏览器长缓存
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 // 这些 scheme 不做重写
@@ -25,6 +26,12 @@ const MAX_REWRITE_BYTES = 4 * 1024 * 1024; // 超过 4MB 的 CSS 不做重写，
 
 // 静态资源扩展名：GET 请求启用边缘缓存（缓解 Wikipedia 等按 IP 限流的目标站）
 const ASSET_RE = /\.(?:css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|eot|mp4|m4v|webm|mp3|ogg|wav|m4a|flac|wasm)$/i;
+
+// 浏览器声明为静态用途的 Sec-Fetch-Dest 值（v2.3：无扩展名的大资源包依靠它识别）
+const STATIC_DESTS = new Set(['style', 'script', 'image', 'font', 'video', 'audio', 'track', 'embed', 'object', 'worker']);
+
+// 浏览器侧静态资源缓存策略：10 分钟内直接用本地缓存，之后先返旧资源、后台异步更新
+const BROWSER_CACHE_CC = 'public, max-age=600, stale-while-revalidate=604800';
 
 // Google 系 consent 预置 Cookie：无用户 Cookie 时注入，跳过 EU 同意页跳转循环
 const CONSENT_SEEDS = { CONSENT: 'YES+cb.20240101-00-p0.en+FX+000', SOCS: 'CAI' };
@@ -54,7 +61,7 @@ export default {
 
     switch (route.type) {
       case 'home':     return new Response(homeHtml(route.last), { headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' } });
-      case 'hook':     return new Response(HOOK_JS, { headers: { 'Content-Type': 'application/javascript;charset=UTF-8', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' } });
+      case 'hook':     return new Response(HOOK_JS, { headers: { 'Content-Type': 'application/javascript;charset=UTF-8', 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*' } });
       case 'redirect': return Response.redirect(new URL(route.to, url).href, 302);
       case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /p/https://example.com 形式。');
       case 'bad':      return simplePage(400, '400 Bad Request', route.msg);
@@ -69,7 +76,7 @@ export const __internals = {
   hostKey, convertSetCookie, restoreCookies, seedUpstreamCookies, upstreamReferer,
   proxyUrl, rewriteUrlAttr, rewriteCSSText, rewriteRefresh, rewriteSrcdoc, mergeQuery,
   resolveRoute, homeHtml, readLastOrigin,
-  SKIP_SCHEME, ASSET_RE,
+  SKIP_SCHEME, ASSET_RE, subCachePlan,
 };
 
 /* ------------------------------------------------------------------ */
@@ -134,6 +141,29 @@ function resolveRoute(request, url) {
   return { type: 'notfound' };
 }
 
+/**
+ * v2.3 缓存决策：判断一个请求是否为静态子资源，返回边缘缓存与浏览器缓存策略。
+ * 识别维度（任一命中即视为静态子资源）：
+ *   1. 浏览器声明的 Sec-Fetch-Dest ∈ {style,script,image,font,media,...} ——
+ *      能命中无扩展名的大资源（Wikipedia /w/load.php、Google ?sz= 图片等）；
+ *   2. 目标 URL 带静态扩展名（ASSET_RE）—— 兼容无 Sec-Fetch-Dest 的传统客户端。
+ * 页面导航（document）与 XHR/fetch（empty，无扩展名时）不缓存，避免缓存个性化内容。
+ */
+function subCachePlan(request, target) {
+  if (request.method !== 'GET') return { edge: null, browser: false };
+  const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  if (!STATIC_DESTS.has(dest) && !ASSET_RE.test(target.pathname)) {
+    return { edge: null, browser: false };
+  }
+  return {
+    edge: {
+      cacheEverything: true,
+      cacheTtlByStatus: { '200-299': 14400, '300-399': 3600, 'any': 60 },
+    },
+    browser: true,
+  };
+}
+
 function mergeQuery(target, search) {
   const s = search.startsWith('?') ? search.slice(1) : search;
   if (!s) return target;
@@ -180,10 +210,9 @@ async function handleProxy(request, targetUrlStr) {
     if (restored) h.set('Cookie', restored);
 
     const init = { method: request.method, headers: h, redirect: 'manual' };
-    // 静态资源启用边缘缓存（仅 GET），缓解按 IP 限流的目标站（如 Wikipedia）
-    if (request.method === 'GET' && ASSET_RE.test(target.pathname)) {
-      init.cf = { cacheEverything: true, cacheTtl: 3600 };
-    }
+    // v2.3：静态子资源（Sec-Fetch-Dest / 扩展名双维度识别）启用边缘缓存，TTL 分层
+    const plan = subCachePlan(request, target);
+    if (plan.edge) init.cf = plan.edge;
     if (!['GET', 'HEAD'].includes(request.method)) {
       init.body = request.body;
       init.duplex = 'half';
@@ -194,32 +223,38 @@ async function handleProxy(request, targetUrlStr) {
     // 仅导航请求允许更新 wp_last，避免子资源请求把兜底站点刷成第三方域
     const sfDest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
     const isNav = sfDest === 'document' || sfDest === '';
-    return buildResponse(resp, target, request, isNav);
+    return buildResponse(resp, target, request, isNav, plan);
   } catch (err) {
     return simplePage(502, '502 代理访问出错', '无法连接目标站点：' + (err && err.message || err));
   }
 }
 
-function buildResponse(resp, target, request, isNav) {
+function buildResponse(resp, target, request, isNav, plan) {
   const headers = new Headers(resp.headers);
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
-  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.2');
+  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.3');
 
-  // Set-Cookie 域转换：目标站 cookie 转存到 Worker 域（按 host / 父域前缀隔离）
-  try {
-    const scs = typeof resp.headers.getSetCookie === 'function'
-      ? resp.headers.getSetCookie()
-      : (resp.headers.get('set-cookie') ? [resp.headers.get('set-cookie')] : []);
-    if (scs.length) {
-      headers.delete('set-cookie');
-      for (const sc of scs) {
-        const converted = convertSetCookie(sc, target.host);
-        if (converted) headers.append('set-cookie', converted);
+  // v2.3：静态子资源不下发/转存 Cookie——防止边缘缓存把 A 用户的会话回放给 B 用户；
+  // 页面与 XHR 响应仍按原有域转换逻辑转存
+  if (plan && plan.browser) {
+    headers.delete('set-cookie');
+  } else {
+    // Set-Cookie 域转换：目标站 cookie 转存到 Worker 域（按 host / 父域前缀隔离）
+    try {
+      const scs = typeof resp.headers.getSetCookie === 'function'
+        ? resp.headers.getSetCookie()
+        : (resp.headers.get('set-cookie') ? [resp.headers.get('set-cookie')] : []);
+      if (scs.length) {
+        headers.delete('set-cookie');
+        for (const sc of scs) {
+          const converted = convertSetCookie(sc, target.host);
+          if (converted) headers.append('set-cookie', converted);
+        }
       }
-    }
-  } catch { /* ignore */ }
+    } catch { /* ignore */ }
+  }
 
   // WebSocket：101 响应原样返回，双向隧道由 runtime 建立
   if (resp.status === 101) {
@@ -240,6 +275,12 @@ function buildResponse(resp, target, request, isNav) {
 
   if (resp.status >= 300 && resp.status < 400) {
     return withLastCookie(new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers }), target, isNav);
+  }
+
+  // v2.3：静态子资源下发浏览器缓存头（重复访问不再逐个回源）。
+  // 原样透传目标站的 private,max-age=0 会让每次翻页都重新拉取全部 JS/CSS/图片。
+  if (plan && plan.browser && resp.status >= 200 && resp.status < 300) {
+    headers.set('Cache-Control', BROWSER_CACHE_CC);
   }
 
   const ct = (headers.get('content-type') || '').toLowerCase();
@@ -266,7 +307,7 @@ function rewriteHTML(resp, target, headers, isNav) {
   // 相对路径解析基准：目标 URL 所在目录（页面里若声明了 <base>，会被单独重写）
   const base = new URL('.', target).href;
   const inject = '<script>window.__WP_BASE__=' + JSON.stringify(target.href) + ';</script>'
-               + '<script src="' + HOOK_PATH + '"></script>';
+               + '<script src="' + HOOK_PATH + '?v=' + HOOK_VER + '"></script>';
 
   const rewriter = new HTMLRewriter()
     .on('head', {
