@@ -28,36 +28,6 @@
 > **部署侧提速（重要）**：`*.workers.dev` 在国内部分网络下 DNS 污染/绕路严重，
 > 是「用代理慢」的第一大根因 —— 参考下方「部署侧提速指南」绑定自定义域名 + 优选 IP。
 
-> **v2.3 更新（专项提速一阶段）**
->
-> 1. 浏览器缓存：静态子资源统一下发 `Cache-Control: public, max-age=600, stale-while-revalidate=604800`，
->    翻页/回退不再逐个回源拉取 JS/CSS/图片（本地实测二次加载 8/10 资源命中缓存，耗时降为 1/3）；
-> 2. 边缘缓存按「Sec-Fetch-Dest + 扩展名」双维度识别：Wikipedia `/w/load.php` 这类无扩展名大包、
->    Google `?sz=` 图片首次可缓存，TTL 分层（2xx 存 4h / 3xx 1h / 其他 60s）；
-> 3. 静态子资源不再透传 Set-Cookie（防边缘缓存串号）；hook.js 改长缓存 + `?v=` 版本化注入；
-> 4. `wrangler.toml` 启用 Smart Placement（免费）：自动把 Worker 调度到离源站更近的节点；
-> 5. 详见下方「性能优化说明」（含 workers.dev 域名慢、建议绑定自定义域名等部署侧措施）。
-
-> **v2.2 更新（修复「回到主页被劫持」）**
->
-> 1. 根路径 `/` 恒定展示代理首页：此前访问过任意网站后，`wp_last` cookie 会把根路径
->    重定向到最近访问的站点，导致在地址栏输入代理域名永远打不开首页，只能手动删 Cookie；
-> 2. 首页新增「继续上次访问」快捷入口（读取 `wp_last` 展示最近站点，一键返回）；
-> 3. `wp_last` 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发）；
-> 4. hook 端裸路径改按当前页面目标站解析，多标签下不再被其他标签页的 `wp_last` 带偏。
-
-> **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
->
-> 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
-> 2. 转存 Cookie 改为 `SameSite=None; Secure`，iframe / 嵌入场景可收 Cookie
-> 3. Google 系上游 Cookie 预置（`CONSENT` / `SOCS`），跳过同意页跳转循环
-> 4. UA 透传 + Referer 保真（还原真实页面 URL）+ 写操作 Origin 伪装
-> 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
->    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
-> 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
-> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；v2.2 起根路径恒定展示代理首页，
->    `/__wp/home` 保留为固定入口
-
 ---
 
 ## 功能特性
