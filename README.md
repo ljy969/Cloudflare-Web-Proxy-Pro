@@ -24,7 +24,7 @@
 
 ##  预览
 
-> 部署后的首页效果（可在此处放置截图，如 `docs/preview.png`）
+![Cloudfllare Web Proxy 预览截图](./doccs/previw.png)
 
 ##  快速开始
 
