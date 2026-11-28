@@ -7,7 +7,19 @@
   <img src="https://img.shields.io/badge/cost-free-brightgreen" alt="free">
 </p>
 
+一个基于 **Cloudflare Workers** 的免费、无服务器（Serverless）Web 代理。
+
 [English](#english) | 简体中文
+
+> **v2.3 更新（专项提速）**
+>
+> 1. 浏览器缓存：静态子资源统一下发 `Cache-Control: public, max-age=600, stale-while-revalidate=604800`，
+>    翻页/回退不再逐个回源拉取 JS/CSS/图片（本地实测二次加载 8/10 资源命中缓存，耗时降为 1/3）；
+> 2. 边缘缓存按「Sec-Fetch-Dest + 扩展名」双维度识别：Wikipedia `/w/load.php` 这类无扩展名大包、
+>    Google `?sz=` 图片首次可缓存，TTL 分层（2xx 存 4h / 3xx 1h / 其他 60s）；
+> 3. 静态子资源不再透传 Set-Cookie（防边缘缓存串号）；hook.js 改长缓存 + `?v=` 版本化注入；
+> 4. `wrangler.toml` 启用 Smart Placement（免费）：自动把 Worker 调度到离源站更近的节点；
+> 5. 详见下方「性能优化说明」（含 workers.dev 域名慢、建议绑定自定义域名等部署侧措施）。
 
 > **v2.2 更新（修复「回到主页被劫持」）**
 >
@@ -16,6 +28,18 @@
 > 2. 首页新增「继续上次访问」快捷入口（读取 `wp_last` 展示最近站点，一键返回）；
 > 3. `wp_last` 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发）；
 > 4. hook 端裸路径改按当前页面目标站解析，多标签下不再被其他标签页的 `wp_last` 带偏。
+
+> **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
+>
+> 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
+> 2. 转存 Cookie 改为 `SameSite=None; Secure`，iframe / 嵌入场景可收 Cookie
+> 3. Google 系上游 Cookie 预置（`CONSENT` / `SOCS`），跳过同意页跳转循环
+> 4. UA 透传 + Referer 保真（还原真实页面 URL）+ 写操作 Origin 伪装
+> 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
+>    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
+> 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
+> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；v2.2 起根路径恒定展示代理首页，
+>    `/__wp/home` 保留为固定入口
 
 ---
 
@@ -35,12 +59,33 @@
 - **Consent 预置**：访问 Google / YouTube 无 Cookie 时自动预置 `CONSENT` / `SOCS`，跳过 EU 同意页跳转循环
 - **请求头保真**：UA 透传客户端真实值、Referer 还原为真实目标页 URL、写操作 Origin 伪装为目标站、`Sec-Fetch-*` 等跨站特征头清理
 - **重定向跟随**：3xx 的 `Location` 与 `meta refresh`、`Refresh` 头全部重写，跳转永不逃逸出代理
-- **边缘缓存**：静态资源（css/js/图片/字体/媒体）启用 Cloudflare 缓存，缓解 Wikipedia 等按 IP 限流的目标站压力
+- **边缘缓存（v2.3 增强）**：静态子资源按「Sec-Fetch-Dest + 扩展名」双维度识别（无扩展名大包也能命中），TTL 分层 2xx 存 4 小时；缓解 Wikipedia 等按 IP 限流的目标站压力
+- **浏览器缓存（v2.3 新增）**：静态子资源下发 `max-age=600, stale-while-revalidate=604800`，翻页/回退直接用本地缓存，过期后先返旧资源后台更新；页面与 API 不缓存，不影响登录态
 - **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
 - **双模式 URL**：入口同时支持 `/p/https://example.com` 与 `/p/https%3A%2F%2Fexample.com`（重写输出统一为编码式，杜绝嵌套参数歧义）；同时兼容原版 `/?url=` 与 `/https://...` 入口
 - **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；根路径 `/` 恒定展示代理首页（v2.2 修复，不再被 `wp_last` 劫持），`/__wp/home` 保留为固定入口，首页提供「继续上次访问」快捷链接
 - **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
 - **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
+
+## 性能优化说明（v2.3）
+
+代理速度 = 客户端→Worker RTT + Worker→目标站 RTT + 传输量。代码侧（v2.3 已做）：
+
+| 层 | 措施 | 效果 |
+| --- | --- | --- |
+| 浏览器 | 静态资源 `max-age=600 + SWR 7 天` | 翻页/回退不再重新拉取 JS/CSS/图片（重复访问提速最大头） |
+| 浏览器 | hook.js 长缓存 + `?v=` 版本化 | 每页省一次再验证往返 |
+| Cloudflare 边缘 | `cacheEverything + cacheTtlByStatus`（按 Sec-Fetch-Dest 识别） | 同节点所有用户共享静态资源，目标站限流时也能秒开 |
+| Worker 调度 | Smart Placement（免费，wrangler.toml 已启用） | 回源占比高时自动靠近源站部署 |
+
+部署侧建议（代码无法解决的部分）：
+
+1. **国内访问 `*.workers.dev` 慢**：该域名在国内部分网络环境下丢包严重。把一个自有域名接入
+   Cloudflare 并绑定 Worker（wrangler.toml 中的 `routes`），通常明显快于 workers.dev；
+2. **目标站本身慢/限流**：换 Worker 出口 IP（重新部署）或稍后重试；
+3. **视频等大流量媒体**：Workers 免费版有 CPU 时间限额，高清视频可能卡顿，属平台限制；
+4. **调整缓存 TTL**：改 `src/index.js` 中 `BROWSER_CACHE_CC` 与 `subCachePlan` 内的
+   `cacheTtlByStatus` 即可；静态资源缓存 10 分钟意味着站点发新版 JS 后最多 10 分钟内可能旧新混用。
 
 ## 快速开始
 
@@ -116,11 +161,11 @@ python3 test/test_site.py          # http://127.0.0.1:8901
 # 终端 2：启动本地 Worker
 npm run dev                        # http://localhost:8787
 
-# 终端 2：运行 55 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、WebSocket…）
+# 终端 2：运行 64 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、WebSocket…）
 python3 test/test_proxy.py
 
 # Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 40 项（含 v2.2 回归用例）
+node test/unit.test.mjs            # 49 项（含 v2.2 回归 / v2.3 缓存决策用例）
 ```
 
 测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
@@ -180,14 +225,16 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.2) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.3) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
 
 - Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
 - Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
 - Parent-domain cookie conversion (`Domain=.google.com` cookies shared across subdomains) with `SameSite=None; Secure`
 - Google consent cookie seeding (`CONSENT` / `SOCS`) to skip the EU consent wall
 - UA passthrough, real-page Referer restoration, Origin spoofing for mutating requests, `Sec-Fetch-*` stripping
-- Edge caching for static assets to ease IP rate-limiting (Wikipedia)
+- Edge caching for static subresources, detected by both `Sec-Fetch-Dest` and file extension (extension-less bundles like Wikipedia's `load.php` are cached too), with tiered TTLs
+- Browser-side caching (`max-age=600, stale-while-revalidate=604800`) for static assets so repeat navigations skip the proxy entirely; pages and APIs stay uncached
+- Long-cached, versioned hook script and Smart Placement enabled in `wrangler.toml`
 - Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
 - Bare-path fallback via the `wp_last` cookie (navigation-only updates, non-root paths only); the root `/` always serves the proxy home (v2.2 fix) with a "resume last visit" shortcut, and `/__wp/home` remains a fixed entry
 - `document.URL` / `documentURI` / `baseURI` spoofed to the target URL

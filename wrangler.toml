@@ -1,6 +1,13 @@
 name = "cloudflare-web-proxy-pro"
 main = "src/index.js"
 compatibility_date = "2024-09-23"
+
+# v2.3 性能：Smart Placement（免费）——当回源耗时占比高时，
+# Cloudflare 自动把 Worker 调度到离源站更近的数据中心，缩短每个子请求的回源 RTT。
+# 若不希望启用，删除下面两行即可。
+[placement]
+mode = "smart"
+
 # 如需绑定自定义域名，取消下面注释并修改
 # routes = [
 #   { pattern = "proxy.yourdomain.com", custom_domain = true }
