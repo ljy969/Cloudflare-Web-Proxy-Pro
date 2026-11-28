@@ -24,7 +24,7 @@
 
 ##  预览
 
-![Cloudfllare Web Proxy 预览截图](./doccs/previw.png)
+![Cloudfllare Web Proxy 预览截图](docs/preview.png)
 
 ##  快速开始
 
