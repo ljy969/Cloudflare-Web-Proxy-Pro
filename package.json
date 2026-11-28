@@ -1,15 +1,24 @@
 {
-  "name": "cloudflare-web-proxy",
-  "version": "1.0.0",
-  "description": "A free, serverless web proxy powered by Cloudflare Workers.",
+  "name": "cloudflare-web-proxy-pro",
+  "version": "2.0.0",
+  "description": "A free, serverless web proxy powered by Cloudflare Workers, enhanced for complex web pages (URL rewriting, JS hooks, cookie conversion, WebSocket forwarding).",
   "main": "src/index.js",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "test:site": "python3 test/test_site.py",
+    "test:assert": "python3 test/test_proxy.py"
   },
-  "keywords": ["cloudflare", "workers", "web-proxy", "serverless"],
+  "keywords": [
+    "cloudflare",
+    "workers",
+    "web-proxy",
+    "serverless",
+    "html-rewriter"
+  ],
   "license": "MIT",
+  "type": "module",
   "devDependencies": {
-    "wrangler": "^3.0.0"
+    "wrangler": "^3.114.17"
   }
 }
