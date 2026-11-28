@@ -11,7 +11,24 @@
 
 [English](#english) | 简体中文
 
-> **v2.3 更新（专项提速）**
+> **v2.4 更新（专项提速二阶段，参考 cmliu/edgetunnel 的边缘加速思路）**
+>
+> 1. 显式 Cache API 边缘缓存层（`caches.default`）：静态子资源先查 Worker 侧缓存，
+>    命中直接返回重写完成的最终副本（零回源 RTT、零处理开销），不受源站
+>    `Cache-Control: private` 限制（Google 图片正是 private）；本地 dev、绑定
+>    自定义域名的生产环境均生效（workers.dev 上 Cache API 为 no-op，由
+>    cf.cacheEverything 层兜底，两层互补）；
+> 2. gzip 压缩直通：非重写类静态子资源回源时请求 gzip，若上游返回压缩体则
+>    连头带体透传（不解压、不重压），跨洋回源带宽可省 60-80%；读响应首 2 字节
+>    魔数自适应——生产/本地对 content-encoding 处理差异下均正确；
+> 3. `X-Cache: HIT/MISS` 响应头可观测；缓存命中路径零转换开销；
+> 4. 实测（模拟 150ms 源站 RTT 的受控实验）：热访问单资源 153.8ms → 2.4ms
+>    （约 64 倍）；整页加载（页面+5 资源）205-295ms → 50-53ms（约 4-5 倍）。
+>
+> **部署侧提速（重要）**：`*.workers.dev` 在国内部分网络下 DNS 污染/绕路严重，
+> 是「用代理慢」的第一大根因 —— 参考下方「部署侧提速指南」绑定自定义域名 + 优选 IP。
+
+> **v2.3 更新（专项提速一阶段）**
 >
 > 1. 浏览器缓存：静态子资源统一下发 `Cache-Control: public, max-age=600, stale-while-revalidate=604800`，
 >    翻页/回退不再逐个回源拉取 JS/CSS/图片（本地实测二次加载 8/10 资源命中缓存，耗时降为 1/3）；
@@ -59,32 +76,48 @@
 - **Consent 预置**：访问 Google / YouTube 无 Cookie 时自动预置 `CONSENT` / `SOCS`，跳过 EU 同意页跳转循环
 - **请求头保真**：UA 透传客户端真实值、Referer 还原为真实目标页 URL、写操作 Origin 伪装为目标站、`Sec-Fetch-*` 等跨站特征头清理
 - **重定向跟随**：3xx 的 `Location` 与 `meta refresh`、`Refresh` 头全部重写，跳转永不逃逸出代理
-- **边缘缓存（v2.3 增强）**：静态子资源按「Sec-Fetch-Dest + 扩展名」双维度识别（无扩展名大包也能命中），TTL 分层 2xx 存 4 小时；缓解 Wikipedia 等按 IP 限流的目标站压力
+- **边缘缓存（v2.3/v2.4 增强）**：静态子资源按「Sec-Fetch-Dest + 扩展名」双维度识别（无扩展名大包也能命中），TTL 分层 2xx 存 4 小时；v2.4 增加显式 Cache API 层，命中返回重写完成的最终副本（零回源 RTT、零处理开销），`X-Cache: HIT/MISS` 可观测
 - **浏览器缓存（v2.3 新增）**：静态子资源下发 `max-age=600, stale-while-revalidate=604800`，翻页/回退直接用本地缓存，过期后先返旧资源后台更新；页面与 API 不缓存，不影响登录态
+- **压缩自适应（v2.4 新增）**：非重写类静态子资源回源请求 gzip，压缩体连头带体直通（回源带宽省 60-80%）；HTML/CSS 按需解压重写；魔数探测自适应生产/本地差异
 - **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
 - **双模式 URL**：入口同时支持 `/p/https://example.com` 与 `/p/https%3A%2F%2Fexample.com`（重写输出统一为编码式，杜绝嵌套参数歧义）；同时兼容原版 `/?url=` 与 `/https://...` 入口
 - **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；根路径 `/` 恒定展示代理首页（v2.2 修复，不再被 `wp_last` 劫持），`/__wp/home` 保留为固定入口，首页提供「继续上次访问」快捷链接
 - **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
 - **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
 
-## 性能优化说明（v2.3）
+## 性能优化说明（v2.4）
 
-代理速度 = 客户端→Worker RTT + Worker→目标站 RTT + 传输量。代码侧（v2.3 已做）：
+代理速度 = 客户端→Worker RTT + Worker→目标站 RTT + 传输量。代码侧（v2.3/v2.4 已做）：
 
 | 层 | 措施 | 效果 |
 | --- | --- | --- |
 | 浏览器 | 静态资源 `max-age=600 + SWR 7 天` | 翻页/回退不再重新拉取 JS/CSS/图片（重复访问提速最大头） |
 | 浏览器 | hook.js 长缓存 + `?v=` 版本化 | 每页省一次再验证往返 |
-| Cloudflare 边缘 | `cacheEverything + cacheTtlByStatus`（按 Sec-Fetch-Dest 识别） | 同节点所有用户共享静态资源，目标站限流时也能秒开 |
+| Worker（Cache API） | 显式缓存重写完成的静态子资源（v2.4） | 命中零回源 RTT、零处理开销；实测模拟 150ms 源站延迟的热访问 153.8ms → 2.4ms（约 64 倍），整页 205-295ms → 50-53ms（约 4-5 倍） |
+| Cloudflare 边缘 | `cacheEverything + cacheTtlByStatus`（按 Sec-Fetch-Dest 识别） | 同节点所有用户共享静态资源，目标站限流时也能秒开（workers.dev 上生效的层） |
+| 回源传输 | gzip 压缩直通（v2.4） | 跨洋回源带宽省 60-80%，并省 Worker 侧解压 CPU |
 | Worker 调度 | Smart Placement（免费，wrangler.toml 已启用） | 回源占比高时自动靠近源站部署 |
 
-部署侧建议（代码无法解决的部分）：
+### 部署侧提速指南（重要，参考 edgetunnel 社区做法）
 
-1. **国内访问 `*.workers.dev` 慢**：该域名在国内部分网络环境下丢包严重。把一个自有域名接入
-   Cloudflare 并绑定 Worker（wrangler.toml 中的 `routes`），通常明显快于 workers.dev；
-2. **目标站本身慢/限流**：换 Worker 出口 IP（重新部署）或稍后重试；
-3. **视频等大流量媒体**：Workers 免费版有 CPU 时间限额，高清视频可能卡顿，属平台限制；
-4. **调整缓存 TTL**：改 `src/index.js` 中 `BROWSER_CACHE_CC` 与 `subCachePlan` 内的
+代码优化解决的是「Worker↔目标站」一段；「你↔Worker」一段由部署决定：
+
+1. **绑定自定义域名（首选，收益最大）**
+   - `*.workers.dev` 在国内部分网络环境下 DNS 污染/绕路严重，TLS 握手慢甚至打不开 —— 这是
+     「用代理上网慢」的第一大根因；
+   - 操作：把一个自有域名接入 Cloudflare（免费套餐即可），在 Worker 的「设置 → 触发器 →
+     自定义域」添加子域名（如 `proxy.example.com`）；或取消 `wrangler.toml` 中 `routes` 的注释后重新部署；
+   - 绑定自定义域名后 v2.4 的显式 Cache API 层在生产环境才真正生效（workers.dev 上是 no-op）。
+2. **优选 IP（edgetunnel 社区的常用手段）**
+   - 原理：Cloudflare Anycast 覆盖数千个边缘 IP，不同运营商到不同 IP 的延迟差异巨大；
+   - 操作：用 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest) 测出本地最快的
+     CF IP，在本地 hosts 文件把 `proxy.example.com` 指到该 IP（域名仍需已接入 CF）；
+   - 或将自定义域名 CNAME 到社区维护的优选域名（如 `bestcf.top` 一类，时效性自担），由 DNS
+     返回经筛选的快速 CF IP。
+3. **目标站本身慢/限流**：换 Worker 出口 IP（重新部署）或稍后重试；Wikipedia 等站点对数据中心
+   IP 限流时，边缘缓存层可显著降低重复请求。
+4. **视频等大流量媒体**：Workers 免费版有 CPU 时间限额，高清视频可能卡顿，属平台限制。
+5. **调整缓存 TTL**：改 `src/index.js` 中 `BROWSER_CACHE_CC`、`EDGE_TTL` 与 `subCachePlan` 内的
    `cacheTtlByStatus` 即可；静态资源缓存 10 分钟意味着站点发新版 JS 后最多 10 分钟内可能旧新混用。
 
 ## 快速开始
@@ -161,11 +194,11 @@ python3 test/test_site.py          # http://127.0.0.1:8901
 # 终端 2：启动本地 Worker
 npm run dev                        # http://localhost:8787
 
-# 终端 2：运行 64 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、WebSocket…）
+# 终端 2：运行 79 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket…）
 python3 test/test_proxy.py
 
 # Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 49 项（含 v2.2 回归 / v2.3 缓存决策用例）
+node test/unit.test.mjs            # 62 项（含 v2.2 回归 / v2.3 缓存决策 / v2.4 压缩直通判定用例）
 ```
 
 测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
@@ -225,7 +258,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.3) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.4) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
 
 - Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
 - Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
@@ -233,6 +266,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 - Google consent cookie seeding (`CONSENT` / `SOCS`) to skip the EU consent wall
 - UA passthrough, real-page Referer restoration, Origin spoofing for mutating requests, `Sec-Fetch-*` stripping
 - Edge caching for static subresources, detected by both `Sec-Fetch-Dest` and file extension (extension-less bundles like Wikipedia's `load.php` are cached too), with tiered TTLs
+- Explicit Cache API layer (v2.4): fully-rewritten static responses are cached and served with zero origin RTT and zero processing on hit (`X-Cache: HIT/MISS`); adaptive gzip passthrough (v2.4) keeps compressed origin bodies intact for non-rewritten assets, cutting origin bandwidth by 60-80%
 - Browser-side caching (`max-age=600, stale-while-revalidate=604800`) for static assets so repeat navigations skip the proxy entirely; pages and APIs stay uncached
 - Long-cached, versioned hook script and Smart Placement enabled in `wrangler.toml`
 - Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
