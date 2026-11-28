@@ -3,6 +3,13 @@ const HOOK_PATH = '/__wp/hook.js';
 const HOOK_VER = '2.3';           // hook 内容变更时递增，用于击穿浏览器长缓存
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+// v2.4 显式边缘缓存（Cache API）参数
+const EDGE_TTL = 14400;                 // 边缘缓存 4 小时（与 cf 层 2xx TTL 一致）
+const EDGE_CACHE_MAX_BYTES = 8 * 1024 * 1024;  // 超过 8MB 的资源不入显式缓存（视频/大文件直接流式透传）
+// 需要服务端重写（因此不能压缩直通）的目标路径判定：HTML 走 dest=document，
+// CSS 走 dest=style 或 .css 扩展名
+const MEDIA_EXT_RE = /\.(?:mp4|m4v|webm|mkv|mov|avi|mp3|ogg|wav|m4a|flac|aac|opus)$/i;
+
 // 这些 scheme 不做重写
 const SKIP_SCHEME = /^(data:|blob:|javascript:|mailto:|about:|tel:|sms:|urn:|#)/i;
 // upstream 请求中需要清理的头（避免跨站特征/干扰）
@@ -38,7 +45,8 @@ const CONSENT_SEEDS = { CONSENT: 'YES+cb.20240101-00-p0.en+FX+000', SOCS: 'CAI' 
 const GOOGLE_FAMILY_RE = /(^|\.)(google\.[a-z.]+|youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com)$/i;
 
 export default {
-  async fetch(request) {
+  // ctx（ExecutionContext）用于 waitUntil：在响应已发给客户端后继续写入边缘缓存
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (request.method === 'OPTIONS') {
@@ -65,7 +73,7 @@ export default {
       case 'redirect': return Response.redirect(new URL(route.to, url).href, 302);
       case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /p/https://example.com 形式。');
       case 'bad':      return simplePage(400, '400 Bad Request', route.msg);
-      case 'proxy':    return handleProxy(request, route.target);
+      case 'proxy':    return handleProxy(request, route.target, ctx);
       default:         return simplePage(500, '内部错误', '未知路由');
     }
   },
@@ -76,7 +84,8 @@ export const __internals = {
   hostKey, convertSetCookie, restoreCookies, seedUpstreamCookies, upstreamReferer,
   proxyUrl, rewriteUrlAttr, rewriteCSSText, rewriteRefresh, rewriteSrcdoc, mergeQuery,
   resolveRoute, homeHtml, readLastOrigin,
-  SKIP_SCHEME, ASSET_RE, subCachePlan,
+  SKIP_SCHEME, ASSET_RE, subCachePlan, wantsEncodingPassthrough, clientAcceptsGzip,
+  isRewritableTarget, EDGE_TTL,
 };
 
 /* ------------------------------------------------------------------ */
@@ -164,6 +173,222 @@ function subCachePlan(request, target) {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* v2.4 提速：压缩直通判定 + 显式边缘缓存                                */
+/* ------------------------------------------------------------------ */
+
+/** 客户端能否接受 gzip 编码（现代浏览器恒为 true；裸 curl 无此头则跳过直通） */
+function clientAcceptsGzip(request) {
+  const ae = (request.headers.get('accept-encoding') || '').toLowerCase();
+  return ae.includes('gzip');
+}
+
+/**
+ * 目标 URL 是否会走服务端重写路径（HTML/CSS）——这类响应必须拿到明文，
+ * 不能压缩直通。判定口径与 buildResponse 的重写分支一致：
+ *   HTML：buildResponse 按 Content-Type 判定（无法在 fetch 前知晓），因此
+ *         dest=document（导航）一律不直通；CSS：dest=style 或 .css 扩展名。
+ */
+function isRewritableTarget(request, target) {
+  const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  if (dest === 'document' || dest === 'style') return true;
+  return /\.css$/i.test(target.pathname);
+}
+
+/**
+ * 是否对该请求启用 gzip 压缩直通：
+ *   · 客户端接受 gzip；
+ *   · 目标不是 HTML/CSS 重写目标；
+ *   · 非媒体类型（音视频本身已压缩，gzip 无收益）；
+ *   · 浏览器声明为静态用途（script/image/font/...）或 URL 带静态扩展名 ——
+ *     dest=empty 的 XHR API 无扩展名时不启用（响应类型未知，保守处理）。
+ */
+function wantsEncodingPassthrough(request, target) {
+  if (!clientAcceptsGzip(request)) return false;
+  if (isRewritableTarget(request, target)) return false;
+  if (MEDIA_EXT_RE.test(target.pathname)) return false;
+  const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  if (dest === 'video' || dest === 'audio') return false;
+  if (dest && STATIC_DESTS.has(dest)) return true;   // style 已被 isRewritableTarget 排除
+  return ASSET_RE.test(target.pathname);
+}
+
+/**
+ * 读出响应 body 的前 need 字节（魔数探测），保留原始 reader 与已超额的完整 chunk。
+ * 返回 { eof, bytes, pending, reader }：
+ *   - bytes：前 need 字节（不足时为实际字节数且 eof=true）;
+ *   - pending：已读但超出 need 的完整 chunk 数组（保持原序）；
+ *   - reader：原始 body reader（尚未读过 pending 之外的内容）。
+ * 后续两条路径都基于同一份数据：
+ *   - 整读缓冲：readAllFrom(reader, pending) 继续读到尾；
+ *   - 流式重组：streamWithPrefix(reader, [bytes, ...pending]) 把已读字节放回流头。
+ */
+async function peekBodyHead(resp, need) {
+  if (!resp.body) return { eof: true, bytes: new Uint8Array(0), pending: [], reader: null };
+  const reader = resp.body.getReader();
+  const pending = [];
+  let acc = new Uint8Array(0);
+  while (acc.byteLength < need) {
+    const { done, value } = await reader.read();
+    if (done) return { eof: true, bytes: acc, pending: [], reader: null };
+    const merged = new Uint8Array(acc.byteLength + value.byteLength);
+    merged.set(acc);
+    merged.set(value, acc.byteLength);
+    acc = merged;
+  }
+  const bytes = acc.subarray(0, need);
+  const overflow = acc.subarray(need);
+  if (overflow.byteLength) pending.push(overflow);
+  return { eof: false, bytes, pending, reader };
+}
+
+function concatBytes(chunks, total) {
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c.subarray(0, Math.min(c.byteLength, total - off)), off); off += c.byteLength; }
+  return out;
+}
+
+/** 把已读出的 chunk（按序）放回流前面，继续接原始 reader */
+function streamWithPrefix(reader, prefixes) {
+  let i = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        if (i < prefixes.length) { controller.enqueue(prefixes[i++]); return; }
+        const { done, value } = await reader.read();
+        if (done) { controller.close(); return; }
+        controller.enqueue(value);
+      } catch (e) { controller.error(e); }
+    },
+    cancel() { try { reader.cancel(); } catch { /* ignore */ } },
+  });
+}
+
+/** gzip 魔数 1f 8b */
+function isGzipMagic(bytes) {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * v2.4 压缩直通分支：对「不需要重写」的响应做自适应处理。
+ * workerd/生产边缘对 content-encoding 的处理有差异：
+ *   - 生产边缘显式请求 gzip 时可能透传压缩体（header 与 body 一致）；
+ *   - workerd 本地会自动解压但保留失效的 content-encoding 头。
+ * 读首 2 字节魔数判定：body 真压缩 → 保留编码头直通；body 已是明文 → 剥掉
+ * 失效头透传明文。两种环境均下发给客户端可正确解码的响应。
+ * 返回 { resp, buffer }：
+ *   - 明文且声明了 Content-Length ≤ 8MB 的资源整读缓冲（buffer）——客户端响应
+ *     与边缘缓存副本共用同一 buffer，避免流 tee 在部分运行时下的消费异常；
+ *   - 压缩体 / 大文件 / 分块未知大小 → 纯流式透传（buffer 为 null，不入显式缓存）。
+ */
+async function passthroughWithEncoding(resp, headers, statusText) {
+  const upstreamEnc = resp.headers.get('content-encoding');
+  const upstreamCL = resp.headers.get('content-length');
+  const head = await peekBodyHead(resp, 2);
+  if (head.eof) {
+    // 空 body：编码/长度头一并剥掉
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return { resp: new Response(null, { status: resp.status, statusText, headers }), buffer: null };
+  }
+  const compressed = isGzipMagic(head.bytes) && !!upstreamEnc;
+  if (compressed) {
+    // 真压缩体：保留编码头直通（content-length 为压缩后长度，与 body 一致）
+    headers.set('content-encoding', upstreamEnc);
+    if (upstreamCL) headers.set('content-length', upstreamCL);
+    else headers.delete('content-length');
+  } else {
+    // 明文（上游已解压或本就未压缩）：剥掉可能失效的编码/长度头
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+  }
+  const declaredCL = parseInt(upstreamCL || '', 10);
+  if (!compressed && Number.isFinite(declaredCL) && declaredCL <= EDGE_CACHE_MAX_BYTES) {
+    // 小资源：整读缓冲，客户端响应与缓存副本共用
+    const { chunks, total } = await readAllFrom(head.reader, head.pending);
+    const buffer = concatBytes([head.bytes, ...chunks], head.bytes.byteLength + total);
+    return { resp: new Response(buffer, { status: resp.status, statusText, headers }), buffer };
+  }
+  const body = streamWithPrefix(head.reader, [head.bytes, ...head.pending]);
+  return { resp: new Response(body, { status: resp.status, statusText, headers }), buffer: null };
+}
+
+/** 读到流结束（明文小资源专用，上游已声明 content-length ≤ 8MB） */
+async function readAllFrom(reader, pending) {
+  const chunks = pending.slice();
+  let total = chunks.reduce((s, c) => s + c.byteLength, 0);
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > EDGE_CACHE_MAX_BYTES * 8) throw new Error('asset too large');
+  }
+  return { chunks, total };
+}
+
+/**
+ * 重写分支（HTML/CSS）前置：确保拿到明文 body。
+ * 若上游真返回了 gzip 压缩体（生产边缘透传场景），用 DecompressionStream 解压；
+ * 若 body 已被运行时解压（workerd 本地，header 失效），直接用明文流。
+ */
+async function ensurePlainBody(resp) {
+  const enc = (resp.headers.get('content-encoding') || '').toLowerCase();
+  if (!enc || !resp.body) return resp;
+  // 重写路径本身有 4MB 上限且需 arrayBuffer（CSS），HTML 大页面极少走此分支
+  //（真实运行时对响应已自动解压，此处仅处理「源站无视 AE 强推 gzip」的罕见情况）
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > MAX_REWRITE_BYTES * 4) throw new Error('compressed body too large to rewrite');
+  }
+  const raw = concatBytes(chunks, total);
+  // 自适应：body 已被运行时解压（头是失效残留）→ 直接用明文
+  if (enc === 'gzip' && isGzipMagic(raw)) {
+    const plain = await new Response(new Response(raw).body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    return new Response(plain, { status: resp.status, headers: resp.headers });
+  }
+  return new Response(raw, { status: resp.status, headers: resp.headers });
+}
+
+/** 显式边缘缓存（Cache API）查询：命中返回缓存的最终响应副本 */
+async function edgeCacheLookup(target) {
+  try { return await caches.default.match(target.href); } catch { return null; }
+}
+
+/**
+ * 显式边缘缓存（Cache API）写入：用 waitUntil 在响应发出后后台写入（不阻塞客户端）。
+ * body 为「明文、重写完成」的最终内容（buffer 或字符串）；仅 200 资源写入，
+ * 键为目标 URL（含 query）。workers.dev 生产环境上 Cache API 为 no-op，静默跳过。
+ */
+function edgeCacheStore(ctx, target, body, respHeaders, mime) {
+  try {
+    if (!ctx || typeof ctx.waitUntil !== 'function' || body == null) return;
+    if (mime.startsWith('video/') || mime.startsWith('audio/')) return;
+    const headers = new Headers(respHeaders);
+    headers.set('Cache-Control', 'public, max-age=' + EDGE_TTL);
+    headers.delete('X-Cache');
+    const stored = new Response(body, { status: 200, headers });
+    ctx.waitUntil(caches.default.put(target.href, stored).catch(() => {}));
+  } catch { /* 缓存失败不影响主流程 */ }
+}
+
+/** 缓存命中出站：重建可变头（X-Cache: HIT），浏览器侧仍用 BROWSER_CACHE_CC */
+function serveFromCache(hit, request, target) {
+  const headers = new Headers(hit.headers);
+  headers.set('X-Cache', 'HIT');
+  headers.set('Cache-Control', BROWSER_CACHE_CC);
+  if (!headers.get('Access-Control-Allow-Origin')) headers.set('Access-Control-Allow-Origin', '*');
+  const status = hit.status === 200 ? 200 : hit.status;
+  return new Response(hit.body, { status, statusText: hit.statusText, headers });
+}
+
 function mergeQuery(target, search) {
   const s = search.startsWith('?') ? search.slice(1) : search;
   if (!s) return target;
@@ -174,7 +399,7 @@ function mergeQuery(target, search) {
 /* 代理主流程                                                          */
 /* ------------------------------------------------------------------ */
 
-async function handleProxy(request, targetUrlStr) {
+async function handleProxy(request, targetUrlStr, ctx) {
   let target;
   try {
     target = new URL(targetUrlStr);
@@ -213,9 +438,21 @@ async function handleProxy(request, targetUrlStr) {
     // v2.3：静态子资源（Sec-Fetch-Dest / 扩展名双维度识别）启用边缘缓存，TTL 分层
     const plan = subCachePlan(request, target);
     if (plan.edge) init.cf = plan.edge;
+    // v2.4：非重写类静态子资源请求 gzip 压缩直通（回源带宽大幅下降）
+    if (plan.edge && wantsEncodingPassthrough(request, target)) {
+      h.set('accept-encoding', 'gzip');
+    }
     if (!['GET', 'HEAD'].includes(request.method)) {
       init.body = request.body;
       init.duplex = 'half';
+    }
+
+    // v2.4：显式 Cache API 边缘缓存——命中直接返回重写完成的最终副本，
+    // 零回源 RTT、零处理开销（workers.dev 生产环境上 Cache API 为 no-op，
+    // 由 cf.cacheEverything 层兜底；本地 dev 与自定义域名部署均生效）
+    if (plan.edge) {
+      const hit = await edgeCacheLookup(target);
+      if (hit) return serveFromCache(hit, request, target);
     }
 
     // WebSocket 升级请求原样转发（Cloudflare Workers 支持 101 透传）
@@ -223,18 +460,19 @@ async function handleProxy(request, targetUrlStr) {
     // 仅导航请求允许更新 wp_last，避免子资源请求把兜底站点刷成第三方域
     const sfDest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
     const isNav = sfDest === 'document' || sfDest === '';
-    return buildResponse(resp, target, request, isNav, plan);
+    return buildResponse(resp, target, request, isNav, plan, ctx);
   } catch (err) {
     return simplePage(502, '502 代理访问出错', '无法连接目标站点：' + (err && err.message || err));
   }
 }
 
-function buildResponse(resp, target, request, isNav, plan) {
+async function buildResponse(resp, target, request, isNav, plan, ctx) {
   const headers = new Headers(resp.headers);
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
-  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.3');
+  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.4');
+  if (plan && plan.edge) headers.set('X-Cache', 'MISS');
 
   // v2.3：静态子资源不下发/转存 Cookie——防止边缘缓存把 A 用户的会话回放给 B 用户；
   // 页面与 XHR 响应仍按原有域转换逻辑转存
@@ -286,17 +524,24 @@ function buildResponse(resp, target, request, isNav, plan) {
   const ct = (headers.get('content-type') || '').toLowerCase();
   const mime = ct.split(';')[0].trim();
 
-  // HTML：流式重写
+  // HTML：流式重写（v2.4：先确保拿到明文 body，生产边缘可能透传压缩体）
   if (mime === 'text/html' || mime === 'application/xhtml+xml') {
-    return rewriteHTML(resp, target, headers, isNav);
+    const plain = await ensurePlainBody(resp);
+    return rewriteHTML(plain, target, headers, isNav);
   }
   // CSS：文本重写（rewriteCSS 内部自带 4MB 上限保护）
   if (mime === 'text/css' || (mime === 'text/plain' && target.pathname.endsWith('.css'))) {
-    return rewriteCSS(resp, target, headers, isNav);
+    const plain = await ensurePlainBody(resp);
+    return rewriteCSS(plain, target, headers, isNav, plan, ctx);
   }
 
-  // 其他类型透传（图片/字体/JSON/JS/视频…）
-  return withLastCookie(new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers }), target, isNav);
+  // 其他类型透传（图片/字体/JSON/JS/视频…）—— v2.4 自适应编码处理 + 边缘缓存
+  const pass = await passthroughWithEncoding(resp, headers, resp.statusText);
+  if (plan && plan.browser && pass.buffer && resp.status === 200) {
+    const mime2 = (headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    edgeCacheStore(ctx, target, pass.buffer, headers, mime2);
+  }
+  return withLastCookie(pass.resp, target, isNav);
 }
 
 /* ------------------------------------------------------------------ */
@@ -493,14 +738,19 @@ function rewriteCSSChunk(text, base) {
   return rewriteCSSText(text, base);
 }
 
-async function rewriteCSS(resp, target, headers, isNav) {
+async function rewriteCSS(resp, target, headers, isNav, plan, ctx) {
   const cssBase = target.href;
   const buf = await resp.arrayBuffer();
   if (buf.byteLength > MAX_REWRITE_BYTES) {
     return withLastCookie(new Response(buf, { status: resp.status, headers }), target, isNav);
   }
   const out = rewriteCSSText(new TextDecoder('utf-8').decode(buf), cssBase);
-  return withLastCookie(new Response(out, { status: resp.status, statusText: resp.statusText, headers }), target, isNav);
+  const finalResp = new Response(out, { status: resp.status, statusText: resp.statusText, headers });
+  // v2.4：重写完成的 CSS 副本写入显式边缘缓存（URL 同为键，命中零重写零回源）
+  if (plan && plan.browser && finalResp.status === 200) {
+    edgeCacheStore(ctx, target, out, headers, 'text/css');
+  }
+  return withLastCookie(finalResp, target, isNav);
 }
 
 /* ------------------------------------------------------------------ */
@@ -713,7 +963,7 @@ function homeHtml(last) {
 <body>
   <div class="container">
     <h1>Web Proxy Pro</h1>
-    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.2</p>
+    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.4（边缘缓存 + 压缩直通提速）</p>
     <form onsubmit="go(event)">
       <input type="text" id="target" placeholder="输入网址，例如: wikipedia.org" required />
       <button type="submit">立即访问</button>
