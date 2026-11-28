@@ -7,11 +7,19 @@
   <img src="https://img.shields.io/badge/cost-free-brightgreen" alt="free">
 </p>
 
-一个基于 **Cloudflare Workers** 的免费、无服务器（Serverless）Web 代理。
-本仓库是 [ljy969/Cloudflare-Web-Proxy](https://github.com/ljy969/Cloudflare-Web-Proxy) 的**复杂网页增强版**：
-通过全量 URL 重写 + 客户端 JS Hook + Cookie 域转换，让样式复杂的动态网页也能正常打开。
-
 [English](#english) | 简体中文
+
+> **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
+>
+> 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
+> 2. 转存 Cookie 改为 `SameSite=None; Secure`，iframe / 嵌入场景可收 Cookie
+> 3. Google 系上游 Cookie 预置（`CONSENT` / `SOCS`），跳过同意页跳转循环
+> 4. UA 透传 + Referer 保真（还原真实页面 URL）+ 写操作 Origin 伪装
+> 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
+>    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
+> 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
+> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；`/` 带 wp_last 时直接代理到最近站点，
+>    代理首页固定入口 `/__wp/home`
 
 ---
 
@@ -25,15 +33,18 @@
 - **开源透明**：全部代码公开，可自由审查与修改
 
 **复杂网页增强（本版新增）**
-- **全量 URL 重写**：HTML 中 `a/img/link/script/iframe/source/video/audio/embed/object/track/form/base` 的所有资源属性、`srcset`、内联 `style`、`<style>` 块与 CSS 文件中的 `url()` / `@import` 统一重写为代理地址（基于 HTMLRewriter 流式处理，无缓冲延迟）
-- **JS Hook 注入**：自动注入客户端脚本，劫持 `fetch` / `XMLHttpRequest` / `location` 赋值与 `assign`/`replace` / `window.open` / `setAttribute` / DOM 反射属性（`el.src=...`）/ `history.pushState` / `WebSocket` / `document.cookie`，SPA 动态请求全部自动走代理
-- **Cookie 域转换**：目标站 Cookie 自动转存到 Worker 域名下（按目标 host 前缀隔离互不串用），请求时还原回注，登录态 / 偏好设置可保持
+- **全量 URL 重写**：HTML 中 `a/img/link/script/iframe/source/video/audio/embed/object/track/form/base` 的所有资源属性、`formaction`、`iframe srcdoc`、`srcset`、内联 `style`、`<style>` 块与 CSS 文件中的 `url()` / `@import` 统一重写为代理地址（基于 HTMLRewriter 流式处理，无缓冲延迟）
+- **JS Hook 注入**：自动注入客户端脚本，劫持 `fetch` / `XMLHttpRequest` / `window.open` / `setAttribute` / DOM 反射属性（`el.src=...`）/ `history.pushState`（含 History.prototype 与跨 realm iframe 补丁）/ `WebSocket` / `EventSource` / `navigator.sendBeacon` / `document.cookie`，SPA 动态请求全部自动走代理；全局点击捕获拦截未重写的绝对链接防逃逸
+- **Cookie 父域转换**：目标站 Cookie 自动转存到 Worker 域名下（host 精确 key + 父域 key 双层隔离），域级 Cookie（`Domain=.google.com`）跨子域共享，请求时还原回注；统一 `SameSite=None; Secure` 保证 iframe 场景可用
+- **Consent 预置**：访问 Google / YouTube 无 Cookie 时自动预置 `CONSENT` / `SOCS`，跳过 EU 同意页跳转循环
+- **请求头保真**：UA 透传客户端真实值、Referer 还原为真实目标页 URL、写操作 Origin 伪装为目标站、`Sec-Fetch-*` 等跨站特征头清理
 - **重定向跟随**：3xx 的 `Location` 与 `meta refresh`、`Refresh` 头全部重写，跳转永不逃逸出代理
-- **防盗链伪装**：`Referer` 固定为目标站 origin、`Origin` 重写、`Sec-Fetch-*` 等跨站特征头清理
+- **边缘缓存**：静态资源（css/js/图片/字体/媒体）启用 Cloudflare 缓存，缓解 Wikipedia 等按 IP 限流的目标站压力
 - **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
 - **双模式 URL**：入口同时支持 `/p/https://example.com` 与 `/p/https%3A%2F%2Fexample.com`（重写输出统一为编码式，杜绝嵌套参数歧义）；同时兼容原版 `/?url=` 与 `/https://...` 入口
-- **裸路径兜底**：页面漏网的根相对资源（如硬编码的 `/favicon.ico`）依据最近访问的目标站自动转发
-- **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`，杜绝资源被浏览器侧拦截
+- **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；`/` 带 wp_last 时直接代理到最近站点，代理首页固定入口 `/__wp/home`
+- **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
+- **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
 
 ## 快速开始
 
@@ -109,14 +120,31 @@ python3 test/test_site.py          # http://127.0.0.1:8901
 # 终端 2：启动本地 Worker
 npm run dev                        # http://localhost:8787
 
-# 终端 2：运行 45 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、WebSocket…）
+# 终端 2：运行 55 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、WebSocket…）
 python3 test/test_proxy.py
+
+# Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
+node test/unit.test.mjs            # 29 项
 ```
 
-测试内容覆盖：HTML 属性重写、`integrity`/`crossorigin`/CSP 删除、`<base>` 重写、srcset、
-CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
-Set-Cookie 域转换与还原回注、Referer 伪装、Sec-Fetch 清理、GET 表单 query 合并、
-POST 透传、`wp_last` 裸路径兜底、WebSocket 101 握手等。
+测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
+`<base>` 重写、srcset、CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
+Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
+Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
+`wp_last` 裸路径与裸根路径兜底、`/__wp/home` 固定入口、WebSocket 101 握手等。
+
+## 站点兼容性说明（v2.1 实测）
+
+| 站点 | 状态 | 说明 |
+| --- | --- | --- |
+| Wikipedia | ✅ 基本可用 | 文章/图片/跨语言链接均为跨域资源，已全部代理重写；数据中心 IP 可能被 Wikimedia 限流（HTTP 403/429），换 Worker 出口 IP 或自绑域名可缓解，边缘缓存也能降低重复请求 |
+| Google 首页 | ✅ 可用 | 完整渲染（Logo/搜索框/按钮/页脚），搜索框 GET 表单经代理提交 |
+| Google 搜索 | ⚠️ 受限 | 搜索结果页对数据中心 IP 出现验证码（`/sorry`），这是 Google 对 Cloudflare Worker 出口 IP 的风控，代码层无法绕过；登录账号后风控会放宽 |
+| YouTube 首页 | ✅ 基本可用 | 框架/导航/搜索/图标完整渲染；未登录匿名用户信息流为空属 YouTube 正常行为 |
+| YouTube 视频页 | ⚠️ 受限 | 部分出口 IP 会被引导到 Google 验证码；播放依赖 googlevideo 流媒体令牌，与出口 IP 绑定，成功率因区域而异 |
+| GitHub | ✅ 完全可用 | React SPA 渲染、仓库页、Issue 页均正常 |
+
+通用限制（无法从代码层绕过）：Google 系对数据中心 IP 的验证码、站点自身的登录风控、`window.location.href = '绝对地址'` 型跳转（浏览器安全边界，location 成员不可被 JS 替换）——此类场景代理会尽力兜底（点击捕获、裸路径回退），但无法保证 100% 拦截。
 
 ## 绑定自定义域名（推荐）
 
@@ -131,8 +159,9 @@ POST 透传、`wp_last` 裸路径兜底、WebSocket 101 握手等。
 ## 已知限制
 
 - 本质仍是**无浏览器沙箱的边缘代理**：`import()` 动态导入、Web Worker 内发起的请求、站点内嵌的第三方统计脚本直连等场景无法完全覆盖。
-- 对强反爬站点（如 LinkedIn、Netflix、部分 Wikipedia 数据中心 IP 限流）、强登录态校验站点（金融、邮箱类）仍可能失败。
-- 不改变 Cloudflare 免费版的 CPU/请求数限制；超大文件（>4MB 的 HTML/CSS）自动降级为透传。
+- **`window.location` 受浏览器安全边界保护**：`href` / `origin` / `assign` / `replace` 等成员定义为 `[LegacyUnforgeable]`（实例自有、不可配置、不可写），任何页面 JS（包括代理注入的 Hook）都无法替换，站点脚本直接给 `location.href` 赋绝对地址时仍可能逃逸；代理通过全局点击捕获、裸路径回退与 `wp_last` 站点记忆尽力兜底。
+- 对强反爬站点（Google 搜索验证码、部分数据中心 IP 限流）、强登录态校验站点（金融、邮箱类）仍可能失败。
+- 不改变 Cloudflare 免费版的 CPU/请求数限制；超大文件（>4MB 的 CSS）自动降级为透传。
 
 ## 安全提示
 
@@ -155,15 +184,17 @@ POST 透传、`wp_last` 裸路径兜底、WebSocket 101 握手等。
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.1) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
 
-- Full URL rewriting for HTML attributes, `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
-- Client-side JS hooks for `fetch` / `XHR` / `location` / `setAttribute` / reflected DOM props / `WebSocket` / `history.pushState` / `document.cookie`
-- Cross-domain cookie conversion (host-prefixed isolation on the worker domain)
-- 3xx / `meta refresh` / `Refresh` redirect rewriting so navigation never escapes the proxy
-- Referer spoofing and `Sec-Fetch-*` header stripping
+- Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
+- Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
+- Parent-domain cookie conversion (`Domain=.google.com` cookies shared across subdomains) with `SameSite=None; Secure`
+- Google consent cookie seeding (`CONSENT` / `SOCS`) to skip the EU consent wall
+- UA passthrough, real-page Referer restoration, Origin spoofing for mutating requests, `Sec-Fetch-*` stripping
+- Edge caching for static assets to ease IP rate-limiting (Wikipedia)
 - Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
-- Bare-path fallback via `wp_last` cookie for leaked root-relative resources
+- Bare-path fallback via the `wp_last` cookie (navigation-only updates); `/` with `wp_last` serves the last visited site, proxy home lives at `/__wp/home`
+- `document.URL` / `documentURI` / `baseURI` spoofed to the target URL
 
 ```bash
 npm install
@@ -171,4 +202,4 @@ npx wrangler login
 npm run deploy
 ```
 
-> Use responsibly and do not use this proxy for sensitive accounts.
+> Use responsibly and do not use this proxy for sensitive accounts. Google may still show captchas for datacenter IPs — that is beyond what code can fix.
