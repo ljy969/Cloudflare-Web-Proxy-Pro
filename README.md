@@ -153,30 +153,6 @@ https://你的worker地址/?url=www.wikipedia.org
 https://你的worker地址/https://www.wikipedia.org
 ```
 
-## 本地测试（新增）
-
-本项目自带一套可复现的自动化测试：
-
-```bash
-# 终端 1：启动本地复杂测试站（含 CSS/JS/图片/iframe/重定向/Cookie/WebSocket 场景）
-python3 test/test_site.py          # http://127.0.0.1:8901
-
-# 终端 2：启动本地 Worker
-npm run dev                        # http://localhost:8787
-
-# 终端 2：运行 79 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket…）
-python3 test/test_proxy.py
-
-# Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 62 项（含 v2.2 回归 / v2.3 缓存决策 / v2.4 压缩直通判定用例）
-```
-
-测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
-`<base>` 重写、srcset、CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
-Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
-Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
-`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手等。
-
 ## 站点兼容性说明（v2.1 实测）
 
 | 站点 | 状态 | 说明 |
