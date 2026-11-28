@@ -53,7 +53,7 @@ export default {
     }
 
     switch (route.type) {
-      case 'home':     return new Response(homeHtml(), { headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' } });
+      case 'home':     return new Response(homeHtml(route.last), { headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' } });
       case 'hook':     return new Response(HOOK_JS, { headers: { 'Content-Type': 'application/javascript;charset=UTF-8', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' } });
       case 'redirect': return Response.redirect(new URL(route.to, url).href, 302);
       case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /p/https://example.com 形式。');
@@ -68,6 +68,7 @@ export default {
 export const __internals = {
   hostKey, convertSetCookie, restoreCookies, seedUpstreamCookies, upstreamReferer,
   proxyUrl, rewriteUrlAttr, rewriteCSSText, rewriteRefresh, rewriteSrcdoc, mergeQuery,
+  resolveRoute, homeHtml, readLastOrigin,
   SKIP_SCHEME, ASSET_RE,
 };
 
@@ -78,19 +79,14 @@ export const __internals = {
 function resolveRoute(request, url) {
   const { pathname, search } = url;
 
-  // 首页：无 wp_last cookie 时（首次访问）展示代理首页；
-  // 已有记录则直接代理到最近访问的站点（防止 SPA 把地址栏改写成裸 / 后
-  // 刷新退回代理首页）。代理首页固定入口 /__wp/home
+  // 首页：根路径恒定展示代理首页（v2.2 修复）。
+  // 此前这里按 wp_last 把 / 重定向到最近访问的站点，导致访问过任意网站后
+  // 在地址栏输入代理域名永远打不开首页，只能手动删 Cookie。
+  // wp_last 仅用于首页「继续上次访问」提示与非根裸路径的服务端兜底。
   if (pathname === '/' && !search) {
-    const last = getCookieValue(request.headers.get('cookie'), 'wp_last');
-    if (!last) return { type: 'home' };
-    try {
-      const origin = decodeURIComponent(last);
-      if (/^https?:\/\//i.test(origin)) return { type: 'proxy', target: origin + '/' };
-    } catch { /* fallthrough */ }
-    return { type: 'home' };
+    return { type: 'home', last: readLastOrigin(request) };
   }
-  if (pathname === '/__wp/home') return { type: 'home' };
+  if (pathname === '/__wp/home') return { type: 'home', last: readLastOrigin(request) };
 
   // 兼容原版：/?url=example.com
   const q = url.searchParams.get('url');
@@ -132,14 +128,9 @@ function resolveRoute(request, url) {
   }
 
   // 兜底：页面漏网的裸路径（/favicon.ico、站点硬编码的相对资源等）
-  // 依据 wp_last cookie 记录的最近一次目标站转发
-  const last = getCookieValue(request.headers.get('cookie'), 'wp_last');
-  if (last) {
-    try {
-      const origin = decodeURIComponent(last);
-      return { type: 'proxy', target: origin + pathname + search };
-    } catch { /* fallthrough */ }
-  }
+  // 依据 wp_last cookie 记录的最近一次目标站转发（根路径不参与，恒为首页）
+  const last = readLastOrigin(request);
+  if (last) return { type: 'proxy', target: last + pathname + search };
   return { type: 'notfound' };
 }
 
@@ -214,7 +205,7 @@ function buildResponse(resp, target, request, isNav) {
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
-  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.1');
+  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.2');
 
   // Set-Cookie 域转换：目标站 cookie 转存到 Worker 域（按 host / 父域前缀隔离）
   try {
@@ -608,6 +599,17 @@ function getCookieValue(cookieHeader, name) {
   return null;
 }
 
+/** 读取 wp_last 记录的最近目标站 origin；仅用于首页「继续上次访问」提示与非根裸路径兜底，不参与根路径路由 */
+function readLastOrigin(request) {
+  const raw = getCookieValue(request.headers.get('cookie'), 'wp_last');
+  if (!raw) return null;
+  try {
+    const origin = decodeURIComponent(raw);
+    if (/^https?:\/\//i.test(origin)) return origin;
+  } catch { /* ignore */ }
+  return null;
+}
+
 function withLastCookie(resp, target, isNav) {
   // 仅页面导航（或无 Sec-Fetch-Dest 的传统客户端）更新 wp_last，
   // 否则 img/script/xhr 等子资源会把兜底站点刷成第三方域，裸路径回退到错误站点
@@ -636,7 +638,16 @@ function simplePage(status, title, msg) {
   );
 }
 
-function homeHtml() {
+function escHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function homeHtml(last) {
+  let host = '';
+  if (last) { try { host = new URL(last).host; } catch { /* ignore */ } }
+  const resume = last && host
+    ? '\n    <a class="resume" href="/p/' + encodeURIComponent(last) + '">继续上次访问：' + escHtml(host) + ' →</a>'
+    : '';
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -653,17 +664,19 @@ function homeHtml() {
     button { margin-top: 16px; width: 100%; padding: 12px; background: linear-gradient(90deg,#1a73e8,#3d8bfd); color: white; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; font-weight: bold; transition: opacity .2s; }
     button:hover { opacity: .9; }
     .feat { margin-top: 22px; text-align: left; background: #f6f9ff; border-radius: 10px; padding: 14px 18px; font-size: 12.5px; color: #445; line-height: 1.9; }
+    .resume { display: block; margin-top: 14px; padding: 10px 14px; background: #fff7e6; border: 1px solid #ffe1a8; border-radius: 8px; color: #8a6d3b; font-size: 13px; text-decoration: none; }
+    .resume:hover { background: #fff1d6; }
     .tip { margin-top: 14px; font-size: 12px; color: #99a; line-height: 1.7; }
   </style>
 </head>
 <body>
   <div class="container">
     <h1>Web Proxy Pro</h1>
-    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.1</p>
+    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.2</p>
     <form onsubmit="go(event)">
       <input type="text" id="target" placeholder="输入网址，例如: wikipedia.org" required />
       <button type="submit">立即访问</button>
-    </form>
+    </form>${resume}
     <div class="feat">
       <b>增强能力</b><br>
       - HTML/CSS 全量 URL 重写，样式图片不再错乱<br>
@@ -702,7 +715,7 @@ function homeHtml() {
  *      站点脚本读取文档 URL 时拿到真实地址；
  *   2) 全局 click 捕获：未重写的绝对链接 preventDefault 后经 toProxy 导航，
  *      拦住动态注入的漏网链接；
- *   3) toProxy 对本代理域的裸路径按 wp_last cookie 兜底，与 worker 侧路由一致。
+ *   3) toProxy 对本代理域的裸路径按当前页面目标站（BASE）兜底，多标签下也不受干扰。
  * 站点脚本直接给 location.href 赋绝对 URL 时仍会逃逸（浏览器安全边界，无法
  * 从页面 JS 层面拦截），此时依赖站点本身使用相对路径/原生 <a> 导航。
  */
@@ -718,34 +731,17 @@ const HOOK_JS = `
   var SKIP = /^(data:|blob:|javascript:|mailto:|about:|tel:|sms:|urn:|#)/i;
   var PREFIX = '/p/';
 
-  var realCookieGet = null;
-
   function enc(abs) {
     var i = abs.indexOf('#');
     if (i >= 0) return PREFIX + encodeURIComponent(abs.slice(0, i)) + abs.slice(i);
     return PREFIX + encodeURIComponent(abs);
   }
 
-  /* wp_last 由服务端下发，document.cookie hook 会把它对站点脚本隐藏，
-     这里用捕获的原始描述符读取，供裸路径兜底使用 */
-  function getWpLast() {
-    try {
-      var all = realCookieGet ? realCookieGet.call(document) : document.cookie;
-      var parts = all.split(';');
-      for (var i = 0; i < parts.length; i++) {
-        var t = parts[i].replace(/^ +/, '').replace(/ +$/, '');
-        if (t.indexOf('wp_last=') === 0) {
-          try { return decodeURIComponent(t.slice(8)) || null; } catch (e) { return null; }
-        }
-      }
-    } catch (e) {}
-    return null;
-  }
-
-  /* 裸路径兜底：worker 域上的非代理路径按 wp_last / BASE origin 转发 */
+  /* 裸路径兜底：worker 域上的非代理路径一律按当前页面的目标站（BASE origin）解析。
+     v2.2：不再读取 wp_last——多标签场景下其他标签页会把 wp_last 刷成别的站点，
+     导致本页漏网裸路径被导向错误的源；服务端路由的兜底仍使用 wp_last */
   function bareToProxy(path) {
-    var last = getWpLast();
-    return enc((last || TARGET_ORIGIN) + path);
+    return enc(TARGET_ORIGIN + path);
   }
 
   function toProxy(u, base) {
@@ -1010,7 +1006,6 @@ const HOOK_JS = `
     var HOSTKEY = new URL(BASE).host.replace(/[^a-zA-Z0-9]/g, '-');
     var PFX = 'wp_' + HOSTKEY + '__';
     var dcd = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
-    if (dcd && dcd.get) realCookieGet = dcd.get;
     Object.defineProperty(document, 'cookie', {
       get: function () {
         var all = dcd.get.call(document) || '';
