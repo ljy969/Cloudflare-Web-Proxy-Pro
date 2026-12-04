@@ -11,6 +11,23 @@
 
 [English](#english) | 简体中文
 
+> **v2.5 更新（更好版：防滥用 = 防限速，参考 1234567Yang/cf-proxy-ex）**
+>
+> 1. **可选访问密码**（`env.PASSWORD`，留空 = 关闭，默认关闭、行为与 v2.4 完全一致）：
+>    cf-proxy-ex 的核心经验——无密码公开代理会被爬虫/扫描器轰炸，免费版每日 10 万
+>    请求配额被耗尽后触发 Cloudflare 限速，这是「代理越用越慢」的现实根因之一。
+>    密码 cookie 仅存 SHA-256 摘要（非明文，泄露 cookie 不泄露密码），输入一次 7 天免验证；
+> 2. **无凭证分级拒绝**：导航请求返回密码页；子资源/XHR 直接 403 JSON——防止浏览器
+>    对整页资源逐个触发密码请求的风暴；凭证有效一律放行（自用自动化脚本友好）；
+> 3. **恶意爬虫拦截**：Bytespider 等无视 robots.txt 的爬虫 UA 无凭证直接 403
+>    （cf-proxy-ex 选择污染结果，这里 403 更省 CPU 与带宽）；`robots.txt` 恒返回
+>    `Disallow all`，防止代理站被搜索引擎收录后遭到扫描；
+> 4. **URL 规范化修复**（cf-proxy-ex #63 同款问题）：`/p/HTTPS://EXAMPLE.COM` 等大写
+>    host 形式与 Cloudflare URL Normalization 冲突会造成无限重定向/无法访问，
+>    现统一 302 到规范形式（幂等不循环，仅 GET/HEAD，POST 直通避免方法丢失）；
+> 5. 密码开启时经本地 wrangler + 真实无头浏览器端到端验证（摘要 cookie 写入、
+>    错误密码提示、免验证重访），性能基准与 v2.4 持平（密码关闭时仅多 1 次 UA 正则）。
+
 > **v2.4 更新（专项提速二阶段，参考 cmliu/edgetunnel 的边缘加速思路）**
 >
 > 1. 显式 Cache API 边缘缓存层（`caches.default`）：静态子资源先查 Worker 侧缓存，
@@ -27,6 +44,36 @@
 >
 > **部署侧提速（重要）**：`*.workers.dev` 在国内部分网络下 DNS 污染/绕路严重，
 > 是「用代理慢」的第一大根因 —— 参考下方「部署侧提速指南」绑定自定义域名 + 优选 IP。
+
+> **v2.3 更新（专项提速一阶段）**
+>
+> 1. 浏览器缓存：静态子资源统一下发 `Cache-Control: public, max-age=600, stale-while-revalidate=604800`，
+>    翻页/回退不再逐个回源拉取 JS/CSS/图片（本地实测二次加载 8/10 资源命中缓存，耗时降为 1/3）；
+> 2. 边缘缓存按「Sec-Fetch-Dest + 扩展名」双维度识别：Wikipedia `/w/load.php` 这类无扩展名大包、
+>    Google `?sz=` 图片首次可缓存，TTL 分层（2xx 存 4h / 3xx 1h / 其他 60s）；
+> 3. 静态子资源不再透传 Set-Cookie（防边缘缓存串号）；hook.js 改长缓存 + `?v=` 版本化注入；
+> 4. `wrangler.toml` 启用 Smart Placement（免费）：自动把 Worker 调度到离源站更近的节点；
+> 5. 详见下方「性能优化说明」（含 workers.dev 域名慢、建议绑定自定义域名等部署侧措施）。
+
+> **v2.2 更新（修复「回到主页被劫持」）**
+>
+> 1. 根路径 `/` 恒定展示代理首页：此前访问过任意网站后，`wp_last` cookie 会把根路径
+>    重定向到最近访问的站点，导致在地址栏输入代理域名永远打不开首页，只能手动删 Cookie；
+> 2. 首页新增「继续上次访问」快捷入口（读取 `wp_last` 展示最近站点，一键返回）；
+> 3. `wp_last` 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发）；
+> 4. hook 端裸路径改按当前页面目标站解析，多标签下不再被其他标签页的 `wp_last` 带偏。
+
+> **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
+>
+> 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
+> 2. 转存 Cookie 改为 `SameSite=None; Secure`，iframe / 嵌入场景可收 Cookie
+> 3. Google 系上游 Cookie 预置（`CONSENT` / `SOCS`），跳过同意页跳转循环
+> 4. UA 透传 + Referer 保真（还原真实页面 URL）+ 写操作 Origin 伪装
+> 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
+>    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
+> 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
+> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；v2.2 起根路径恒定展示代理首页，
+>    `/__wp/home` 保留为固定入口
 
 ---
 
@@ -55,7 +102,14 @@
 - **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
 - **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
 
-## 性能优化说明（v2.4）
+**防滥用体系（v2.5 新增，参考 cf-proxy-ex）**
+- **可选访问密码**：`wrangler.toml` 的 `[vars] PASSWORD` 或 Dashboard Secret 配置，留空关闭；密码页中文 UI，浏览器端 SHA-256 摘要后写 cookie（明文密码不落 cookie），7 天免验证
+- **分级拒绝**：无凭证导航 → 密码页；无凭证子资源/XHR → 403 JSON（防风暴）；凭证有效一律放行
+- **爬虫拦截**：Bytespider/PetalBot/semrush 等已知恶意爬虫 UA 无凭证直接 403（密码关闭时也生效）
+- **robots.txt**：恒返回 `User-Agent: * / Disallow: /`，防搜索引擎收录后被扫描滥用
+- **URL 规范化**：大写 host/缺末尾斜杠/默认端口统一 302 到规范编码形式，规避 Cloudflare URL Normalization 无限重定向
+
+## 性能优化与防滥用说明（v2.3-v2.5）
 
 代理速度 = 客户端→Worker RTT + Worker→目标站 RTT + 传输量。代码侧（v2.3/v2.4 已做）：
 
@@ -67,6 +121,7 @@
 | Cloudflare 边缘 | `cacheEverything + cacheTtlByStatus`（按 Sec-Fetch-Dest 识别） | 同节点所有用户共享静态资源，目标站限流时也能秒开（workers.dev 上生效的层） |
 | 回源传输 | gzip 压缩直通（v2.4） | 跨洋回源带宽省 60-80%，并省 Worker 侧解压 CPU |
 | Worker 调度 | Smart Placement（免费，wrangler.toml 已启用） | 回源占比高时自动靠近源站部署 |
+| 配额保护（v2.5） | 访问密码 + 爬虫拦截 + robots.txt | 防爬虫/扫描器轰炸耗尽免费配额触发限速——「越用越慢」的现实根因之一 |
 
 ### 部署侧提速指南（重要，参考 edgetunnel 社区做法）
 
@@ -126,6 +181,26 @@ npm run deploy
 https://cloudflare-web-proxy-pro.你的子域.workers.dev
 ```
 
+### 开启访问密码（v2.5，强烈建议）
+
+无密码的公开代理会被爬虫/扫描器轰炸：免费版每日 10 万请求配额被耗尽后触发
+Cloudflare 限速，代理会「越用越慢」（参考 cf-proxy-ex 的限速说明）。开启方法二选一：
+
+```toml
+# 方法一：wrangler.toml [vars]（随代码部署）
+[vars]
+PASSWORD = "你的密码"
+```
+
+```text
+方法二（更安全，改密码无需重新部署）：Dashboard → Workers → 你的 Worker →
+设置 → 变量和机密 → 添加 PASSWORD（类型选「机密」）。注意 Dashboard 上的值会
+覆盖 wrangler.toml。
+```
+
+开启后首次访问会看到密码页，输入正确密码后 7 天内免重复验证；密码 cookie 仅存
+SHA-256 摘要。本地开发时临时验证：`npx wrangler dev --var PASSWORD:demo123`。
+
 ### 本地开发调试
 
 ```bash
@@ -152,6 +227,33 @@ https://你的worker地址/p/https%3A%2F%2Fwww.wikipedia.org
 https://你的worker地址/?url=www.wikipedia.org
 https://你的worker地址/https://www.wikipedia.org
 ```
+
+## 本地测试（新增）
+
+本项目自带一套可复现的自动化测试：
+
+```bash
+# 终端 1：启动本地复杂测试站（含 CSS/JS/图片/iframe/重定向/Cookie/WebSocket 场景）
+python3 test/test_site.py          # http://127.0.0.1:8901
+
+# 终端 2：启动本地 Worker
+npm run dev                        # http://localhost:8787
+
+# 终端 2：运行 88 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket、robots/爬虫拦截/URL 规范化…）
+python3 test/test_proxy.py
+
+# Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
+node test/unit.test.mjs            # 78 项（含 v2.2 回归 / v2.3 缓存决策 / v2.4 压缩直通 / v2.5 访问控制与规范化用例）
+
+# v2.5 访问密码集成测试（自带启动 wrangler dev --var PASSWORD:demo123，无需手动前置）
+python3 test/test_auth.py          # 10 项：密码页 / 403 分级拒绝 / 摘要放行 / robots
+```
+
+测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
+`<base>` 重写、srcset、CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
+Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
+Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
+`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手等。
 
 ## 站点兼容性说明（v2.1 实测）
 
@@ -188,12 +290,29 @@ https://你的worker地址/https://www.wikipedia.org
 - **请勿**通过本项目登录银行、支付、邮箱等涉及敏感信息的账号。
 - 代理服务器可以看到经过它的明文请求内容，请只在可信环境中使用。
 - 如需自用，建议绑定自定义域名并避免公开分享地址，以减少被滥用的风险。
+- **公开部署务必开启访问密码**（见上文「开启访问密码」）：既防爬虫轰炸限速，也避免
+  陌生人利用你的 Worker 访问违规内容导致账号被 Cloudflare 风控。
+- 访问密码的 cookie 存的是 SHA-256 摘要而非明文密码，但传输层仍依赖 HTTPS
+  （workers.dev 与自定义域名默认启用），请勿在与密码相同的其他站点复用密码。
 
 ## 免责声明
 
 本项目仅供**学习、研究和个人合法使用**（如网络技术学习、开发调试、API 中转等）。
 使用者应遵守所在地区的法律法规以及 Cloudflare 的服务条款。
 因使用本项目产生的任何后果，由使用者自行承担，作者不承担任何责任。
+
+## 与同类项目的差异（v2.5）
+
+| 能力 | 原版 ljy969 | cf-proxy-ex | 本项目 v2.5 |
+| --- | --- | --- | --- |
+| URL 入口 | `/?url=` | `/https://...` | 双模式 `/p/`（编码+原始）+ 兼容前两者 |
+| HTML 重写 | HTMLRewriter | 客户端 DOMParser 全文重写（服务端零重写，首屏闪变、SPA 兼容弱） | HTMLRewriter 流式（服务端完成，首屏即正确） |
+| 访问密码 | 无 | 有（明文 cookie） | 有（SHA-256 摘要 cookie + 分级拒绝） |
+| 爬虫拦截 / robots | 无 | 有 | 有（403 快速拒绝） |
+| 静态资源缓存 | 无 | 无 | 浏览器 SWR + 显式 Cache API + cf 边缘三层 |
+| Cookie 跨站 | 全局共享 | host 级 | 父域链（Google/YouTube 登录态可保持） |
+| URL 规范化 | 无 | 有（#63） | 有（幂等 302，GET/HEAD only） |
+| 性能专项 | 无 | 客户端承担重写省 CPU | 缓存/压缩直通/Smart Placement，实测整页 50-53ms |
 
 ## 开源协议
 
@@ -204,7 +323,7 @@ https://你的worker地址/https://www.wikipedia.org
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.4) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.5) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
 
 - Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
 - Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
@@ -218,6 +337,7 @@ https://你的worker地址/https://www.wikipedia.org
 - Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
 - Bare-path fallback via the `wp_last` cookie (navigation-only updates, non-root paths only); the root `/` always serves the proxy home (v2.2 fix) with a "resume last visit" shortcut, and `/__wp/home` remains a fixed entry
 - `document.URL` / `documentURI` / `baseURI` spoofed to the target URL
+- Anti-abuse suite (v2.5, inspired by cf-proxy-ex): optional access password (`PASSWORD` env var, SHA-256 digest cookie, tiered rejection — password page for navigations, 403 JSON for subresources), known malicious-crawler UA blocking (403), `robots.txt` always `Disallow all`, and canonical-URL normalization redirects fixing infinite-redirect loops caused by Cloudflare URL Normalization (cf-proxy-ex #63)
 
 ```bash
 npm install

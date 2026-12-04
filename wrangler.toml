@@ -8,6 +8,15 @@ compatibility_date = "2024-09-23"
 [placement]
 mode = "smart"
 
+# v2.5 访问密码（参考 cf-proxy-ex 防滥用思路）：
+# 留空 = 关闭（默认，行为与旧版一致）。设置后所有访问需先输入密码（7 天免验证）。
+# 强烈建议生产环境开启：无密码公开代理会被爬虫/扫描器轰炸，免费版每日 10 万
+# 请求配额被耗尽后触发 Cloudflare 限速，代理会「越用越慢」。
+# 也可在 Dashboard → Workers → Settings → Variables 中将其配置为 Secret（更安全，
+# 部署后修改无需重新发布）。注意：Dashboard 上的变量会覆盖本文件的值。
+[vars]
+PASSWORD = ""
+
 # 如需绑定自定义域名，取消下面注释并修改
 # routes = [
 #   { pattern = "proxy.yourdomain.com", custom_domain = true }
