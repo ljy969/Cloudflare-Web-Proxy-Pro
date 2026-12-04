@@ -11,7 +11,29 @@
 
 [English](#english) | 简体中文
 
-> **v2.5 更新（更好版：防滥用 = 防限速，参考 1234567Yang/cf-proxy-ex）**
+> **v2.6 更新
+>
+> 1. **根路径原始 URL 主入口**（cf-proxy-ex 的签名用法）：`https://代理域名/https://目标站/任意路径`
+>    直接代理，URL 可读、可直接拼接；页面内无前导斜杠的相对地址由浏览器天然解析到正确
+>    目标。无协议形式 `/example.com/a` 自动 302 补 https；`/p/编码` 与 `/?url=` 保留为
+>    兼容入口（GET 302 到根路径规范形式，POST 直通防方法丢失）；首页表单/快捷入口
+>    同步改为根路径用法（cf-proxy-ex 体验）。
+> 2. **源码级 location 替换 + `__wpLocation` 替身**（cf-proxy-ex 的 ProxyLocation 手法）：
+>    `window.location` 全部成员是 [LegacyUnforgeable]，页面 JS 无法 hook，
+>    「location.href = 绝对地址」必然逃逸。服务端把 HTML（≤2MB）与 JS（≤4MB）源码中的
+>    `window.location` / `document.location` / `location.href` / `location.replace(` /
+>    `location.assign(` / `location=` 替换为 `__wpLocation`（带标识符边界断言，不破坏
+>    `obj.location` 与字符串字面量）：读 → 返回真实目标 URL，写 → 经代理导航永不逃逸。
+>    大 HTML（>2MB）保持流式重写不受影响；重写后的 JS 副本仍进边缘缓存，热路径零开销。
+> 3. **MutationObserver 动态重写**：innerHTML / insertAdjacentHTML 解析产生的属性不走
+>    setAttribute hook，监听 documentElement 子树动态补一轮 URL 重写，并剥离动态加入的
+>    `integrity` / `crossorigin`（SRI 校验必败）。
+> 4. **script 加载失败重试**：error 捕获阶段对失败的 `<script src>` 去 integrity、
+>    重写地址后重挂一次，抢救被 SRI/CSP 拦截的关键脚本。
+> 5. 保留 v2.3-v2.5 全部能力（三层缓存 / gzip 自适应 / Cookie 父域链 / Consent 预置 /
+>    WebSocket / 防滥用）。性能基准与 v2.5 持平（热路径全部在噪声范围内）。
+
+> **v2.5 更新**
 >
 > 1. **可选访问密码**（`env.PASSWORD`，留空 = 关闭，默认关闭、行为与 v2.4 完全一致）：
 >    cf-proxy-ex 的核心经验——无密码公开代理会被爬虫/扫描器轰炸，免费版每日 10 万
@@ -87,8 +109,11 @@
 - **开源透明**：全部代码公开，可自由审查与修改
 
 **复杂网页增强（本版新增）**
+- **根路径代理入口（v2.6，cf-proxy-ex 方式）**：`https://代理域名/https://目标站/任意路径` 直接代理，URL 可读可拼接；无前导斜杠的相对地址由浏览器天然解析到正确目标；兼容入口 `/p/编码式`、`/p/原始拼接式`、`/?url=` 全部保留（GET 302 到根路径规范形式，POST 直通）
 - **全量 URL 重写**：HTML 中 `a/img/link/script/iframe/source/video/audio/embed/object/track/form/base` 的所有资源属性、`formaction`、`iframe srcdoc`、`srcset`、内联 `style`、`<style>` 块与 CSS 文件中的 `url()` / `@import` 统一重写为代理地址（基于 HTMLRewriter 流式处理，无缓冲延迟）
+- **源码级 location 替换（v2.6）**：HTML/JS 源码中的 location 引用替换为 `__wpLocation` 替身——读返回真实目标 URL、写经代理导航，`location.href = 绝对地址` 不再逃逸
 - **JS Hook 注入**：自动注入客户端脚本，劫持 `fetch` / `XMLHttpRequest` / `window.open` / `setAttribute` / DOM 反射属性（`el.src=...`）/ `history.pushState`（含 History.prototype 与跨 realm iframe 补丁）/ `WebSocket` / `EventSource` / `navigator.sendBeacon` / `document.cookie`，SPA 动态请求全部自动走代理；全局点击捕获拦截未重写的绝对链接防逃逸
+- **MutationObserver 动态重写（v2.6）**：动态插入节点（innerHTML 等）与属性修改自动补一轮 URL 重写，动态剥离 `integrity` / `crossorigin`；script 加载失败自动去 integrity 重试一次
 - **Cookie 父域转换**：目标站 Cookie 自动转存到 Worker 域名下（host 精确 key + 父域 key 双层隔离），域级 Cookie（`Domain=.google.com`）跨子域共享，请求时还原回注；统一 `SameSite=None; Secure` 保证 iframe 场景可用
 - **Consent 预置**：访问 Google / YouTube 无 Cookie 时自动预置 `CONSENT` / `SOCS`，跳过 EU 同意页跳转循环
 - **请求头保真**：UA 透传客户端真实值、Referer 还原为真实目标页 URL、写操作 Origin 伪装为目标站、`Sec-Fetch-*` 等跨站特征头清理
@@ -97,9 +122,8 @@
 - **浏览器缓存（v2.3 新增）**：静态子资源下发 `max-age=600, stale-while-revalidate=604800`，翻页/回退直接用本地缓存，过期后先返旧资源后台更新；页面与 API 不缓存，不影响登录态
 - **压缩自适应（v2.4 新增）**：非重写类静态子资源回源请求 gzip，压缩体连头带体直通（回源带宽省 60-80%）；HTML/CSS 按需解压重写；魔数探测自适应生产/本地差异
 - **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
-- **双模式 URL**：入口同时支持 `/p/https://example.com` 与 `/p/https%3A%2F%2Fexample.com`（重写输出统一为编码式，杜绝嵌套参数歧义）；同时兼容原版 `/?url=` 与 `/https://...` 入口
 - **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；根路径 `/` 恒定展示代理首页（v2.2 修复，不再被 `wp_last` 劫持），`/__wp/home` 保留为固定入口，首页提供「继续上次访问」快捷链接
-- **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL（`window.location` 本身受浏览器安全边界保护无法替换，详见已知限制）
+- **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL；location 读写经 `__wpLocation` 替身代理（v2.6）
 - **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
 
 **防滥用体系（v2.5 新增，参考 cf-proxy-ex）**
@@ -210,22 +234,24 @@ npm run dev
 
 ## 使用方法
 
-**方法 1：通过首页搜索框**
+**方法 1：通过首页搜索框 / 快捷入口**
 
-打开你的 Worker 地址，在输入框中填写网址（如 `wikipedia.org`），点击 **立即访问**。
+打开你的 Worker 地址，在输入框中填写网址（如 `wikipedia.org`），点击 **立即访问**；或直接点击首页的 Wikipedia / GitHub / Google / DuckDuckGo 快捷入口。
 
-**方法 2：直接拼接地址（两种形式等价）**
-
-```
-https://你的worker地址/p/https://www.wikipedia.org
-https://你的worker地址/p/https%3A%2F%2Fwww.wikipedia.org
-```
-
-**方法 3：兼容原版入口**
+**方法 2：在任意网址前面加上代理域名（v2.6 主入口，cf-proxy-ex 用法）**
 
 ```
-https://你的worker地址/?url=www.wikipedia.org
 https://你的worker地址/https://www.wikipedia.org
+https://你的worker地址/https://github.com/ljy969/Cloudflare-Web-Proxy-Pro
+https://你的worker地址/wikipedia.org        （无协议形式自动补 https）
+```
+
+**方法 3：兼容入口（v2.0-v2.5 旧链接继续可用）**
+
+```
+https://你的worker地址/p/https://www.wikipedia.org       （自动 302 到根路径规范形式）
+https://你的worker地址/p/https%3A%2F%2Fwww.wikipedia.org （同上）
+https://你的worker地址/?url=www.wikipedia.org            （同上）
 ```
 
 ## 本地测试（新增）
@@ -239,21 +265,23 @@ python3 test/test_site.py          # http://127.0.0.1:8901
 # 终端 2：启动本地 Worker
 npm run dev                        # http://localhost:8787
 
-# 终端 2：运行 88 项断言测试（HTML/CSS 重写、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket、robots/爬虫拦截/URL 规范化…）
+# 终端 2：运行 107 项断言测试（HTML/CSS/JS 重写、location 替换、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket、根路径入口、robots/爬虫拦截/URL 规范化…）
 python3 test/test_proxy.py
 
-# Cookie 父域链 / consent 预置 / Referer 保真等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 78 项（含 v2.2 回归 / v2.3 缓存决策 / v2.4 压缩直通 / v2.5 访问控制与规范化用例）
+# Cookie 父域链 / consent 预置 / Referer 保真 / location 替换 / 根路径路由等纯逻辑单元测试（无需 Worker 环境）
+node test/unit.test.mjs            # 113 项（含 v2.2-v2.6 回归用例）
 
 # v2.5 访问密码集成测试（自带启动 wrangler dev --var PASSWORD:demo123，无需手动前置）
 python3 test/test_auth.py          # 10 项：密码页 / 403 分级拒绝 / 摘要放行 / robots
 ```
 
 测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
-`<base>` 重写、srcset、CSS `url()`/`@import`、JS 透传、API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
+`<base>` 重写、srcset、CSS `url()`/`@import`、HTML/JS 源码级 location 替换（含字符串字面量/对象属性误伤防护）、
+API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
 Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
 Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
-`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手等。
+`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手、
+根路径主入口/兼容入口 302/无协议形式/单斜杠塌缩展开、JS 重写副本进边缘缓存等。
 
 ## 站点兼容性说明（v2.1 实测）
 
@@ -266,7 +294,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 | YouTube 视频页 | ⚠️ 受限 | 部分出口 IP 会被引导到 Google 验证码；播放依赖 googlevideo 流媒体令牌，与出口 IP 绑定，成功率因区域而异 |
 | GitHub | ✅ 完全可用 | React SPA 渲染、仓库页、Issue 页均正常 |
 
-通用限制（无法从代码层绕过）：Google 系对数据中心 IP 的验证码、站点自身的登录风控、`window.location.href = '绝对地址'` 型跳转（浏览器安全边界，location 成员不可被 JS 替换）——此类场景代理会尽力兜底（点击捕获、裸路径回退），但无法保证 100% 拦截。
+通用限制（无法从代码层绕过）：Google 系对数据中心 IP 的验证码、站点自身的登录风控——`window.location.href = '绝对地址'` 型跳转已由 v2.6 的源码级 location 替换解决，极少数跨 realm 取原生 location 的写法（如 `win.location`）仍可能逃逸，代理会尽力兜底（点击捕获、裸路径回退）但无法保证 100% 拦截。
 
 ## 绑定自定义域名（推荐）
 
@@ -281,9 +309,9 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 ## 已知限制
 
 - 本质仍是**无浏览器沙箱的边缘代理**：`import()` 动态导入、Web Worker 内发起的请求、站点内嵌的第三方统计脚本直连等场景无法完全覆盖。
-- **`window.location` 受浏览器安全边界保护**：`href` / `origin` / `assign` / `replace` 等成员定义为 `[LegacyUnforgeable]`（实例自有、不可配置、不可写），任何页面 JS（包括代理注入的 Hook）都无法替换，站点脚本直接给 `location.href` 赋绝对地址时仍可能逃逸；代理通过全局点击捕获、裸路径回退与 `wp_last` 站点记忆尽力兜底。
+- **location 替换覆盖范围**：源码级替换覆盖 HTML（≤2MB）内联脚本与 JS 文件（≤4MB）中的常见引用（`window.location` / `document.location` / `location.href` / `location.replace(` / `location.assign(` / `location=`）；超过体积上限的页面/脚本保持流式透传（运行时 hook 仍能拦截其发起的请求）；跨 realm 取原生 location 的写法（`win.location`、`top.location`）不在替换范围内。
 - 对强反爬站点（Google 搜索验证码、部分数据中心 IP 限流）、强登录态校验站点（金融、邮箱类）仍可能失败。
-- 不改变 Cloudflare 免费版的 CPU/请求数限制；超大文件（>4MB 的 CSS）自动降级为透传。
+- 不改变 Cloudflare 免费版的 CPU/请求数限制；超大文件（>2MB 的 HTML、>4MB 的 CSS/JS）自动降级为流式透传。
 
 ## 安全提示
 
@@ -301,18 +329,20 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 使用者应遵守所在地区的法律法规以及 Cloudflare 的服务条款。
 因使用本项目产生的任何后果，由使用者自行承担，作者不承担任何责任。
 
-## 与同类项目的差异（v2.5）
+## 与同类项目的差异（v2.6）
 
-| 能力 | 原版 ljy969 | cf-proxy-ex | 本项目 v2.5 |
+| 能力 | 原版 ljy969 | cf-proxy-ex | 本项目 v2.6 |
 | --- | --- | --- | --- |
-| URL 入口 | `/?url=` | `/https://...` | 双模式 `/p/`（编码+原始）+ 兼容前两者 |
-| HTML 重写 | HTMLRewriter | 客户端 DOMParser 全文重写（服务端零重写，首屏闪变、SPA 兼容弱） | HTMLRewriter 流式（服务端完成，首屏即正确） |
+| URL 入口 | `/?url=` | `/https://...` | **根路径 `/https://...` 主入口（同 cf-proxy-ex）** + `/p/`、`/?url=` 兼容入口 |
+| HTML 重写 | HTMLRewriter | 客户端 DOMParser 全文重写（服务端零重写，首屏闪变、SPA 兼容弱） | HTMLRewriter 流式 + 源码级 location 替换（≤2MB 缓冲，大页面仍流式） |
+| location 逃逸 | 无法拦截 | `__location__yproxy__` 替身 | `__wpLocation` 替身（带标识符边界断言，字符串/对象属性不误伤） |
+| 动态 DOM | 无 | MutationObserver + script 重试 | 同款（MutationObserver 重写 + integrity 剥离 + script 失败重试） |
 | 访问密码 | 无 | 有（明文 cookie） | 有（SHA-256 摘要 cookie + 分级拒绝） |
 | 爬虫拦截 / robots | 无 | 有 | 有（403 快速拒绝） |
 | 静态资源缓存 | 无 | 无 | 浏览器 SWR + 显式 Cache API + cf 边缘三层 |
 | Cookie 跨站 | 全局共享 | host 级 | 父域链（Google/YouTube 登录态可保持） |
-| URL 规范化 | 无 | 有（#63） | 有（幂等 302，GET/HEAD only） |
-| 性能专项 | 无 | 客户端承担重写省 CPU | 缓存/压缩直通/Smart Placement，实测整页 50-53ms |
+| URL 规范化 | 无 | 有（#63） | 有（幂等 302，GET/HEAD only，兼容入口统一归一） |
+| 性能专项 | 无 | 客户端承担重写省 CPU | 缓存/压缩直通/Smart Placement，实测整页 50-65ms |
 
 ## 开源协议
 
@@ -323,7 +353,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 <a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.5) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages.
+**Cloudflare Web Proxy Pro** (v2.6) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages, adopting the cf-proxy-ex proxying approach (root-path raw URLs `/https://target/...`, source-level `__wpLocation` location stub, MutationObserver dynamic rewriting, script-error retry) while keeping the streaming HTMLRewriter, three-layer caching and parent-domain cookies that go beyond it.
 
 - Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
 - Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
@@ -334,7 +364,7 @@ Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并
 - Explicit Cache API layer (v2.4): fully-rewritten static responses are cached and served with zero origin RTT and zero processing on hit (`X-Cache: HIT/MISS`); adaptive gzip passthrough (v2.4) keeps compressed origin bodies intact for non-rewritten assets, cutting origin bandwidth by 60-80%
 - Browser-side caching (`max-age=600, stale-while-revalidate=604800`) for static assets so repeat navigations skip the proxy entirely; pages and APIs stay uncached
 - Long-cached, versioned hook script and Smart Placement enabled in `wrangler.toml`
-- Dual-mode entry: `/p/https://example.com` and `/p/https%3A%2F%2Fexample.com`, plus legacy `/?url=`
+- Root-path entry (v2.6, cf-proxy-ex style): `https://proxy.domain/https://target/any/path` served directly; legacy entries `/p/<encoded>`, `/p/<raw>` and `/?url=` all still work (GET 302 to the canonical root-path form, POST proxied without redirect)
 - Bare-path fallback via the `wp_last` cookie (navigation-only updates, non-root paths only); the root `/` always serves the proxy home (v2.2 fix) with a "resume last visit" shortcut, and `/__wp/home` remains a fixed entry
 - `document.URL` / `documentURI` / `baseURI` spoofed to the target URL
 - Anti-abuse suite (v2.5, inspired by cf-proxy-ex): optional access password (`PASSWORD` env var, SHA-256 digest cookie, tiered rejection — password page for navigations, 403 JSON for subresources), known malicious-crawler UA blocking (403), `robots.txt` always `Disallow all`, and canonical-URL normalization redirects fixing infinite-redirect loops caused by Cloudflare URL Normalization (cf-proxy-ex #63)
