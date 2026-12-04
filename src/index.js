@@ -1,7 +1,33 @@
 /**
- * Cloudflare Web Proxy — Pro 版 v2.5（复杂网页增强 + 性能优化 + 防滥用体系）
+ * Cloudflare Web Proxy — Pro 版 v2.6（采用 cf-proxy-ex 的代理方式做更好版）
  *
- * v2.5 更好版（参考 1234567Yang/cf-proxy-ex 的防滥用与规范化经验）：
+ * v2.6 代理方式升级
+ *  A. 根路径原始 URL 入口（照搬 cf-proxy-ex 的代理方式）：
+ *     https://代理域名/https://目标站/任意路径 —— 直接代理，不再 302 到 /p/ 编码式。
+ *     优势：URL 可读、可直接拼接；页面内无前导斜杠的相对地址由浏览器天然解析到
+ *     正确目标（/https://site.com/dir/page 上的 img/x.png → /https://site.com/dir/img/x.png）；
+ *     站点脚本读 location.pathname 拿到含目标站的可解析路径。无协议形式
+ *     /example.com/a 302 补 https；/p/编码 与 /?url= 保留为兼容入口（GET 302 到
+ *     根路径规范形式，POST 直通防方法丢失）。
+ *  B. 源码级 location 替换 + __wpLocation 替身（照搬 cf-proxy-ex 的 ProxyLocation）：
+ *     window.location 全部成员都是 [LegacyUnforgeable]，页面 JS 无法 hook，
+ *     「location.href = 绝对地址」必然逃逸。服务端把 HTML（≤2MB）与 JS（≤4MB）
+ *     源码中的 window.location / document.location / location.href / location.replace( /
+ *     location.assign( / location= 替换为 __wpLocation：读 → 返回真实目标 URL（站点
+ *     自检逻辑拿到正确值），写 → 经 toProxy 导航永不逃逸。替换带标识符边界断言
+ *     （前缀不能是 . / 标识符字符 / 引号），不破坏 obj.location 与字符串字面量。
+ *     大 HTML（>2MB）保持流式重写不受影响。
+ *  C. MutationObserver 动态重写（照搬）：innerHTML/insertAdjacentHTML 解析产生的
+ *     属性不经过 setAttribute hook，监听 documentElement 子树的节点插入与属性修改，
+ *     动态补一轮 URL 重写并剥离动态加入的 integrity / crossorigin（SRI 校验必败）。
+ *  D. script 加载失败重试（照搬）：error 捕获阶段对失败的 <script src> 去 integrity、
+ *     重写地址后重挂一次，抢救被 SRI/CSP 拦截的关键脚本。
+ *  E. 保留 v2.3/v2.4/v2.5 全部能力：三层缓存（浏览器 SWR + cf.cacheEverything +
+ *     Cache API 显式层）、gzip 自适应直通、Cookie 父域链、Consent 预置、WebSocket/
+ *     EventSource/Beacon 转发、防滥用体系。JS 响应进入重写链路后不再压缩直通
+ *     （重写后的 JS 副本仍进显式缓存，二次加载零开销）。
+ *
+ * v2.5 更好版
  *  A. 可选访问密码（env.PASSWORD，留空 = 关闭，默认关闭、行为与 v2.4 完全一致）：
  *     cf-proxy-ex 的核心经验——无密码公开代理会被爬虫/扫描器轰炸，免费版每日
  *     10 万请求配额被耗尽后触发 Cloudflare 限速，这是「代理越用越慢」的现实
@@ -91,10 +117,23 @@
  *  7. 兜底代理：页面漏网的裸路径请求按 wp_last cookie 记录的最近目标站自动转发（根路径除外）
  */
 
-const PREFIX = '/p/';            // 代理路径前缀
+const PREFIX = '/p/';            // 兼容入口前缀（v2.0-v2.5 编码式，GET 302 到根路径形式）
 const HOOK_PATH = '/__wp/hook.js';
-const HOOK_VER = '2.3';           // hook 内容变更时递增，用于击穿浏览器长缓存
+const HOOK_VER = '2.6';           // hook 内容变更时递增，用于击穿浏览器长缓存
+// v2.6 源码级 location 替换的体积上限（超过则保持流式，不做替换）
+const HTML_REPLACE_MAX = 2 * 1024 * 1024;
+const JS_REPLACE_MAX = 4 * 1024 * 1024;
 const FALLBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+// v2.6（参考 cf-proxy-ex）：源码级 location 替换规则（详见 replaceLocationRefs 处注释）
+const LOC_SUBS = [
+  [/(?<![.\w$'"])window\.location\b/g, 'window.__wpLocation'],
+  [/(?<![.\w$'"])document\.location\b/g, 'document.__wpLocation'],
+  [/(?<![.\w$'"])location\.href\b/g, '__wpLocation.href'],
+  [/(?<![.\w$'"])location\.replace\(/g, '__wpLocation.replace('],
+  [/(?<![.\w$'"])location\.assign\(/g, '__wpLocation.assign('],
+  [/(?<![.\w$'"])location\s*=(?![=>])/g, '__wpLocation ='],
+];
 
 // v2.4 显式边缘缓存（Cache API）参数
 const EDGE_TTL = 14400;                 // 边缘缓存 4 小时（与 cf 层 2xx TTL 一致）
@@ -177,7 +216,7 @@ export default {
       case 'home':     return new Response(homeHtml(route.last), { headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' } });
       case 'hook':     return new Response(HOOK_JS, { headers: { 'Content-Type': 'application/javascript;charset=UTF-8', 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*' } });
       case 'redirect': return Response.redirect(new URL(route.to, url).href, 302);
-      case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /p/https://example.com 形式。');
+      case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /https://example.com 形式。');
       case 'bad':      return simplePage(400, '400 Bad Request', route.msg);
       case 'proxy':    return handleProxy(request, route.target, ctx);
       default:         return simplePage(500, '内部错误', '未知路由');
@@ -192,6 +231,9 @@ export const __internals = {
   resolveRoute, homeHtml, readLastOrigin,
   SKIP_SCHEME, ASSET_RE, subCachePlan, wantsEncodingPassthrough, clientAcceptsGzip,
   isRewritableTarget, EDGE_TTL,
+  // v2.6 代理方式（HOOK_JS 声明在文件尾部，用 getter 规避 TDZ）
+  replaceLocationRefs, expandScheme, looksLikeHost, LOC_SUBS, redirectCanonical,
+  get HOOK_JS() { return HOOK_JS; },
   // v2.5 访问控制
   authGate, authDigestOf, envPassword, forbiddenJson, authPage,
   AUTH_COOKIE, AUTH_SALT, BOT_UA_RE, ROBOTS_TXT,
@@ -333,7 +375,7 @@ function resolveRoute(request, url) {
   if (q) {
     let t = q.trim();
     if (!/^https?:\/\//i.test(t)) t = 'https://' + t;
-    return { type: 'redirect', to: PREFIX + encodeURIComponent(t) };
+    return redirectCanonical(request, t);
   }
 
   if (pathname === HOOK_PATH) return { type: 'hook' };
@@ -341,17 +383,17 @@ function resolveRoute(request, url) {
     return { type: 'notfound' };
   }
 
+  // ---- 兼容入口：/p/编码式 与 /p/原始拼接式（v2.0-v2.5 形式）----
+  // GET/HEAD 统一 302 到根路径规范形式（v2.6 主入口）；POST 直通代理避免方法丢失。
   if (pathname.startsWith(PREFIX)) {
     const rest = pathname.slice(PREFIX.length);
     let raw = '';
     try { raw = decodeURIComponent(rest); } catch { raw = rest; }
-
-    // WebSocket scheme：hook 会把 ws://wss:// 编码进代理 URL，这里转回 http(s)
-    raw = raw.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+    raw = expandScheme(raw);
 
     if (!/^https?:\/\//i.test(raw)) {
       // 原始拼接式：/p/https://example.com/a?b=c（search 在 url.search 中）
-      const joined = rest + search;
+      const joined = expandScheme(rest) + search;
       if (/^https?:\/\//i.test(joined)) raw = joined;
       else return { type: 'bad', msg: '无法解析目标地址：' + raw };
     } else if (search) {
@@ -359,23 +401,40 @@ function resolveRoute(request, url) {
       raw = mergeQuery(raw, search);
     }
 
-    // v2.5：URL 规范化（cf-proxy-ex #63 同款问题）——大写 host、缺末尾斜杠等
-    // 非规范形式会被 Cloudflare URL Normalization 改写，与我们解码出的原始 URL
-    // 产生偏差，极端情况下造成无限重定向。统一 302 到规范形式：URL.href 幂等，
-    // 不会循环；仅 GET/HEAD 做（POST 重定向会丢方法），POST 直接代理。
     if (request.method === 'GET' || request.method === 'HEAD') {
+      // 兼容入口统一 302 到根路径规范形式（v2.6 主入口），地址栏保持单一形态；
+      // canon 与 raw 一致时也重定向（幂等不循环）；解析失败返回 bad。
       let canon = null;
-      try { canon = new URL(raw).href; } catch { /* 解析失败按原样走，后续统一报 400 */ }
-      if (canon && canon !== raw) return { type: 'redirect', to: PREFIX + encodeURIComponent(canon) };
+      try { canon = new URL(raw).href; } catch { /* fallthrough */ }
+      if (canon) return { type: 'redirect', to: '/' + canon };
+      return { type: 'bad', msg: '无法解析目标地址：' + raw };
     }
-
     return { type: 'proxy', target: raw };
   }
 
-  // 兼容原版旧式路径：/https://example.com/a
-  const legacy = pathname.slice(1) + search;
-  if (/^https?:\/\//i.test(legacy)) {
-    return { type: 'redirect', to: PREFIX + encodeURIComponent(legacy) };
+  // ---- v2.6 主入口（cf-proxy-ex 代理方式）：/https://example.com/a?b=c 直接代理 ----
+  const rest0 = expandScheme(pathname.slice(1));
+  if (rest0 && /^https?:\/\//i.test(rest0)) {
+    const target = rest0 + search;
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      // 规范化 302（cf-proxy-ex #63 同款）：大写 host、缺末尾斜杠、默认端口等
+      // 非规范形式统一重定向；URL.href 幂等不会循环；POST 直通防方法丢失。
+      return redirectCanonical(request, target);
+    }
+    return { type: 'proxy', target };
+  }
+
+  // WebSocket scheme：hook 会把 ws://wss:// 映射进代理路径，这里转回 http(s)
+  if (rest0 && /^wss?:\/\//i.test(rest0)) {
+    const target = rest0.replace(/^wss?:\/\//i, (m) => (/^wss/i.test(m) ? 'https://' : 'http://')) + search;
+    return { type: 'proxy', target };
+  }
+
+  // 无协议形式：/example.com/a → 302 补 https://（cf-proxy-ex 行为）。
+  // 仅当首段「形似域名」时启用（含点 + 末段像 TLD 且非资源扩展名），
+  // 避免误伤漏网的裸资源路径（/logo.png 等仍走 wp_last 兜底）。
+  if (rest0 && looksLikeHost(rest0)) {
+    return { type: 'redirect', to: '/https://' + rest0 + search };
   }
 
   // 兜底：页面漏网的裸路径（/favicon.ico、站点硬编码的相对资源等）
@@ -383,6 +442,37 @@ function resolveRoute(request, url) {
   const last = readLastOrigin(request);
   if (last) return { type: 'proxy', target: last + pathname + search };
   return { type: 'notfound' };
+}
+
+/** Cloudflare URL Normalization 可能将路径中的 // 塌缩为 /（/https:/example.com），展开还原 */
+function expandScheme(s) {
+  return s.replace(/^(https?):\/(?!\/)/i, '$1://')
+          .replace(/^(wss?):\/(?!\/)/i, '$1://');
+}
+
+/** 无协议形式是否「形似域名」：含点、末段像 TLD 且不是资源扩展名 */
+const ASSET_TLD_SKIP = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'ico', 'css', 'js', 'mjs', 'cjs',
+  'json', 'txt', 'xml', 'map', 'html', 'htm', 'pdf', 'zip', 'gz', 'woff', 'woff2',
+  'ttf', 'otf', 'eot', 'mp4', 'webm', 'mkv', 'mp3', 'ogg', 'wav', 'm4a', 'flac', 'wasm',
+]);
+function looksLikeHost(rest) {
+  const seg = rest.split(/[/?#]/)[0].split(':')[0].split('@').pop();
+  if (!seg || !seg.includes('.')) return false;
+  const last = seg.slice(seg.lastIndexOf('.') + 1).toLowerCase();
+  return /^[a-z]{2,}$/.test(last) && !ASSET_TLD_SKIP.has(last);
+}
+
+/**
+ * GET/HEAD 请求 302 到规范形式（URL.href 归一小写 host / 默认端口 / 缺省斜杠）。
+ * canon 与输入一致时直接代理（幂等无循环）；解析失败返回 bad。
+ */
+function redirectCanonical(request, target) {
+  let canon = null;
+  try { canon = new URL(target).href; } catch { /* fallthrough */ }
+  if (!canon) return { type: 'bad', msg: '无法解析目标地址：' + target };
+  if (canon === target) return { type: 'proxy', target };
+  return { type: 'redirect', to: '/' + canon };
 }
 
 /**
@@ -427,7 +517,9 @@ function clientAcceptsGzip(request) {
 function isRewritableTarget(request, target) {
   const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
   if (dest === 'document' || dest === 'style') return true;
-  return /\.css$/i.test(target.pathname);
+  // v2.6：JS 进入重写链路（源码级 location 替换），不再压缩直通
+  if (dest === 'script') return true;
+  return /\.(css|js|mjs|cjs)$/i.test(target.pathname);
 }
 
 /**
@@ -706,7 +798,7 @@ async function buildResponse(resp, target, request, isNav, plan, ctx) {
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
-  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.5');
+  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.6');
   if (plan && plan.edge) headers.set('X-Cache', 'MISS');
 
   // v2.3：静态子资源不下发/转存 Cookie——防止边缘缓存把 A 用户的会话回放给 B 用户；
@@ -769,6 +861,11 @@ async function buildResponse(resp, target, request, isNav, plan, ctx) {
     const plain = await ensurePlainBody(resp);
     return rewriteCSS(plain, target, headers, isNav, plan, ctx);
   }
+  // v2.6：JS 文本进入重写链路（源码级 location 替换，参考 cf-proxy-ex）
+  if (mime.endsWith('javascript') || mime === 'application/ecmascript' || mime === 'text/ecmascript') {
+    const plain = await ensurePlainBody(resp);
+    return rewriteJS(plain, target, headers, isNav, plan, ctx);
+  }
 
   // 其他类型透传（图片/字体/JSON/JS/视频…）—— v2.4 自适应编码处理 + 边缘缓存
   const pass = await passthroughWithEncoding(resp, headers, resp.statusText);
@@ -783,7 +880,48 @@ async function buildResponse(resp, target, request, isNav, plan, ctx) {
 /* HTML 流式重写                                                        */
 /* ------------------------------------------------------------------ */
 
-function rewriteHTML(resp, target, headers, isNav) {
+/* ------------------------------------------------------------------ */
+/* v2.6（参考 cf-proxy-ex）：源码级 location 替换                         */
+/* ------------------------------------------------------------------ */
+/*
+ * window.location 的所有成员都是 [LegacyUnforgeable]，页面 JS 层面无法 hook，
+ * 「location.href = 绝对地址」必然逃逸出代理。cf-proxy-ex 的解法是在服务端把
+ * HTML/JS 源码中的 location 引用整体替换为一个可代理的替身 __wpLocation：
+ *   - 读（href/origin/...）→ 返回真实目标 URL，站点自检逻辑拿到正确值；
+ *   - 写（href / assign / replace / 整个对象赋值）→ 经 hook 端 toProxy 导航。
+ * 仅替换以标识符边界出现的引用（前一个字符不能是 . / 标识符字符 / 引号），
+ * 避免破坏 obj.location、字符串字面量等场景；大小写敏感，__wpLocation 自身
+ * 含大写 L 不会被二次匹配。不影响我们注入的脚本（注入发生在替换之后）。
+ */
+
+function replaceLocationRefs(code) {
+  if (!code) return code;
+  for (let i = 0; i < LOC_SUBS.length; i++) {
+    code = code.replace(LOC_SUBS[i][0], LOC_SUBS[i][1]);
+  }
+  return code;
+}
+
+/**
+ * 读取响应体为 UTF-8 文本（上限 cap）。超限时返回已读字节重组的完整流
+ * （streamWithPrefix 不丢数据），调用方回退到流式透传路径。
+ */
+async function readBodyText(resp, cap) {
+  if (!resp.body) return { over: false, text: '' };
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > cap) return { over: true, stream: streamWithPrefix(reader, chunks) };
+  }
+  return { over: false, text: new TextDecoder('utf-8').decode(concatBytes(chunks, total)) };
+}
+
+async function rewriteHTML(resp, target, headers, isNav) {
   // 相对路径解析基准：目标 URL 所在目录（页面里若声明了 <base>，会被单独重写）
   const base = new URL('.', target).href;
   const inject = '<script>window.__WP_BASE__=' + JSON.stringify(target.href) + ';</script>'
@@ -886,26 +1024,39 @@ function rewriteHTML(resp, target, headers, isNav) {
       },
     });
 
-  return withLastCookie(rewriter.transform(new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers })), target, isNav);
+  let src;
+  if (resp.body) {
+    // v2.6：小页面整体缓冲做源码级 location 替换（cf-proxy-ex 手法），
+    // 大页面（>2MB）保持流式，仅做属性级重写不受影响
+    const body = await readBodyText(resp, HTML_REPLACE_MAX);
+    const text = body.over ? null : replaceLocationRefs(body.text);
+    src = text != null
+      ? new Response(text, { status: resp.status, statusText: resp.statusText, headers })
+      : new Response(body.stream, { status: resp.status, statusText: resp.statusText, headers });
+  } else {
+    src = new Response(null, { status: resp.status, statusText: resp.statusText, headers });
+  }
+
+  return withLastCookie(rewriter.transform(src), target, isNav);
 }
 
 /* ------------------------------------------------------------------ */
 /* URL 重写工具函数                                                     */
 /* ------------------------------------------------------------------ */
 
-/** 绝对 URL → 编码式代理 URL（保留 #fragment） */
+/** 绝对 URL → 根路径代理 URL（cf-proxy-ex 形式 /https://target/…，保留 #fragment） */
 function proxyUrl(abs) {
   const i = abs.indexOf('#');
-  if (i >= 0) return PREFIX + encodeURIComponent(abs.slice(0, i)) + abs.slice(i);
-  return PREFIX + encodeURIComponent(abs);
+  if (i >= 0) return '/' + abs.slice(0, i) + abs.slice(i);
+  return '/' + abs;
 }
 
 /** HTML 属性值 → 代理 URL（相对地址先按 base 解析） */
 function rewriteUrlAttr(v, base) {
   const t = v.trim();
   if (!t || SKIP_SCHEME.test(t)) return v;
-  // 已经是本代理的 URL 则不再处理
-  if (t.startsWith(PREFIX) || t.includes('/' + PREFIX)) return v;
+  // 已经是本代理的 URL（根路径原始形式）则不再处理
+  if (/^\/https?:\/\//i.test(t)) return v;
   try {
     return proxyUrl(new URL(t, base).href);
   } catch {
@@ -914,6 +1065,8 @@ function rewriteUrlAttr(v, base) {
 }
 
 function rewriteSrcset(v, base) {
+  // data:/blob: 候选内含逗号（如内联 SVG），整体不重写避免拆坏
+  if (/^\s*(?:data|blob):/i.test(v)) return v;
   return v.split(',').map((seg) => {
     const s = seg.trim();
     if (!s) return '';
@@ -979,13 +1132,42 @@ async function rewriteCSS(resp, target, headers, isNav, plan, ctx) {
   if (buf.byteLength > MAX_REWRITE_BYTES) {
     return withLastCookie(new Response(buf, { status: resp.status, headers }), target, isNav);
   }
-  const out = rewriteCSSText(new TextDecoder('utf-8').decode(buf), cssBase);
+  // v2.6：按响应头 charset 解码（gb2312/gbk 等非 UTF-8 CSS 不乱码），输出统一 utf-8
+  const m = (headers.get('content-type') || '').match(/charset=([^\s;]+)/i);
+  let dec = 'utf-8';
+  if (m) { try { new TextDecoder(m[1].trim()); dec = m[1].trim(); } catch { /* 未知编码回退 utf-8 */ } }
+  const out = rewriteCSSText(new TextDecoder(dec).decode(buf), cssBase);
   const finalResp = new Response(out, { status: resp.status, statusText: resp.statusText, headers });
   // v2.4：重写完成的 CSS 副本写入显式边缘缓存（URL 同为键，命中零重写零回源）
   if (plan && plan.browser && finalResp.status === 200) {
     edgeCacheStore(ctx, target, out, headers, 'text/css');
   }
   return withLastCookie(finalResp, target, isNav);
+}
+
+/**
+ * v2.6：JS 文本重写（源码级 location 替换，参考 cf-proxy-ex）。
+ * ≤4MB 整体缓冲替换后输出（重写副本进显式边缘缓存）；超限流式透传，
+ * 运行时 fetch/XHR/DOM hook 仍能拦截其发起的请求。
+ */
+async function rewriteJS(resp, target, headers, isNav, plan, ctx) {
+  let out = null;
+  let streamBody = null;
+  if (resp.body) {
+    const body = await readBodyText(resp, JS_REPLACE_MAX);
+    if (body.over) streamBody = body.stream;
+    else out = replaceLocationRefs(body.text);
+  } else {
+    out = '';
+  }
+  if (out != null) {
+    const finalResp = new Response(out, { status: resp.status, statusText: resp.statusText, headers });
+    if (plan && plan.browser && finalResp.status === 200) {
+      edgeCacheStore(ctx, target, out, headers, 'application/javascript');
+    }
+    return withLastCookie(finalResp, target, isNav);
+  }
+  return withLastCookie(new Response(streamBody, { status: resp.status, statusText: resp.statusText, headers }), target, isNav);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1001,10 +1183,14 @@ function upstreamReferer(request, target) {
   if (r) {
     try {
       const u = new URL(r);
+      // v2.6：根路径代理页 Referer（/https://target/...）
+      const rest = expandScheme(u.pathname.slice(1)) + (u.search || '');
+      if (/^https?:\/\//i.test(rest)) return rest;
+      // 兼容旧 /p/ 编码式代理页 Referer
       if (u.pathname.startsWith(PREFIX)) {
-        let rest = u.pathname.slice(PREFIX.length) + (u.search || '');
-        try { rest = decodeURIComponent(rest); } catch { /* 原始拼接式保持原样 */ }
-        if (/^https?:\/\//i.test(rest)) return rest;
+        let legacy = u.pathname.slice(PREFIX.length) + (u.search || '');
+        try { legacy = decodeURIComponent(legacy); } catch { /* 原始拼接式保持原样 */ }
+        if (/^https?:\/\//i.test(legacy)) return legacy;
       }
     } catch { /* ignore */ }
   }
@@ -1172,7 +1358,7 @@ function homeHtml(last) {
   let host = '';
   if (last) { try { host = new URL(last).host; } catch { /* ignore */ } }
   const resume = last && host
-    ? '\n    <a class="resume" href="/p/' + encodeURIComponent(last) + '">继续上次访问：' + escHtml(host) + ' →</a>'
+    ? '\n    <a class="resume" href="/' + last + '">继续上次访问：' + escHtml(host) + ' →</a>'
     : '';
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1189,6 +1375,9 @@ function homeHtml(last) {
     input[type="text"]:focus { border-color: #1a73e8; }
     button { margin-top: 16px; width: 100%; padding: 12px; background: linear-gradient(90deg,#1a73e8,#3d8bfd); color: white; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; font-weight: bold; transition: opacity .2s; }
     button:hover { opacity: .9; }
+    .quick { margin-top: 12px; font-size: 12.5px; color: #556; }
+    .quick a { color: #1a73e8; text-decoration: none; margin: 0 6px; }
+    .quick a:hover { text-decoration: underline; }
     .feat { margin-top: 22px; text-align: left; background: #f6f9ff; border-radius: 10px; padding: 14px 18px; font-size: 12.5px; color: #445; line-height: 1.9; }
     .resume { display: block; margin-top: 14px; padding: 10px 14px; background: #fff7e6; border: 1px solid #ffe1a8; border-radius: 8px; color: #8a6d3b; font-size: 13px; text-decoration: none; }
     .resume:hover { background: #fff1d6; }
@@ -1198,18 +1387,19 @@ function homeHtml(last) {
 <body>
   <div class="container">
     <h1>Web Proxy Pro</h1>
-    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.5（边缘缓存 + 压缩直通 + 防滥用）</p>
+    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.6（cf-proxy-ex 式代理 + 边缘缓存 + 防滥用）</p>
     <form onsubmit="go(event)">
       <input type="text" id="target" placeholder="输入网址，例如: wikipedia.org" required />
       <button type="submit">立即访问</button>
-    </form>${resume}
+    </form>
+    <div class="quick">快捷访问：<a href="/https://en.wikipedia.org/wiki/Cloudflare">Wikipedia</a> | <a href="/https://github.com/">GitHub</a> | <a href="/https://www.google.com/">Google</a> | <a href="/https://duckduckgo.com/">DuckDuckGo</a></div>${resume}
     <div class="feat">
       <b>增强能力</b><br>
-      - HTML/CSS 全量 URL 重写，样式图片不再错乱<br>
-      - JS Hook：fetch / XHR / 动态跳转自动走代理<br>
-      - Cookie 父域转换（Google/YouTube 登录态可保持）<br>
-      - Consent 预置跳过 Google 同意墙 + 边缘缓存抗限流<br>
-      - WebSocket / EventSource / Beacon 转发 + Referer 保真
+      - 任意网址前加域名即可访问：https://本域名/https://目标站（cf-proxy-ex 代理方式）<br>
+      - HTML/CSS 全量 URL 重写 + location 替身（JS 跳转永不逃逸）<br>
+      - JS Hook：fetch / XHR / 动态跳转 / MutationObserver 动态重写自动走代理<br>
+      - Cookie 父域转换（Google/YouTube 登录态可保持）+ Consent 预置跳过同意墙<br>
+      - WebSocket / EventSource / Beacon 转发 + 三层边缘缓存 + 防滥用体系
     </div>
     <div class="tip">
       提示：请勿通过本代理登录涉及敏感信息的账号。<br>
@@ -1221,8 +1411,9 @@ function homeHtml(last) {
     function go(e) {
       e.preventDefault();
       var val = document.getElementById('target').value.trim();
-      if (!val.startsWith('http://') && !val.startsWith('https://')) val = 'https://' + val;
-      window.location.href = window.location.origin + '/p/' + encodeURIComponent(val);
+      if (!val) return;
+      /* cf-proxy-ex 用法：在任意网址前加上本代理域名 */
+      window.location.href = window.location.origin + '/' + val;
     }
   </script>
 </body>
@@ -1235,15 +1426,15 @@ function homeHtml(last) {
 /*
  * 重要说明：window.location 的 href / origin / assign / replace / reload 等成员
  * 是 [LegacyUnforgeable]——定义在 location 实例上且 configurable:false，
- * 任何 JS 都无法替换或拦截。因此本 hook 不再尝试 hook location（v2.0 中该
- * hook 实际是空操作），改用三层替代方案：
- *   1) document.URL / documentURI / baseURI 伪装为目标 URL（这三个可配置），
- *      站点脚本读取文档 URL 时拿到真实地址；
- *   2) 全局 click 捕获：未重写的绝对链接 preventDefault 后经 toProxy 导航，
- *      拦住动态注入的漏网链接；
+ * 任何 JS 都无法替换或拦截。v2.6 起采用 cf-proxy-ex 的两层方案彻底解决：
+ *   0) 服务端源码级替换（见 LOC_SUBS）：HTML/JS 源码中的 location 引用先替换为
+ *      __wpLocation 替身（本脚本定义：读返回真实目标 URL、写经 toProxy 导航），
+ *      「location.href = 绝对地址」不再逃逸；
+ *   1) document.URL / documentURI / baseURI 伪装为目标 URL（这三个可配置）；
+ *   2) 全局 click 捕获：未重写的绝对链接 preventDefault 后经 toProxy 导航；
  *   3) toProxy 对本代理域的裸路径按当前页面目标站（BASE）兜底，多标签下也不受干扰。
- * 站点脚本直接给 location.href 赋绝对 URL 时仍会逃逸（浏览器安全边界，无法
- * 从页面 JS 层面拦截），此时依赖站点本身使用相对路径/原生 <a> 导航。
+ * 极少数绕过替换的引用（如 win.location 跨 realm 取原生 location）仍可能逃逸，
+ * 此时依赖站点本身使用相对路径/原生 <a> 导航。
  */
 
 const HOOK_JS = `
@@ -1255,17 +1446,18 @@ const HOOK_JS = `
   var TARGET_ORIGIN = TARGET.origin;
   var ORIGIN = location.origin;
   var SKIP = /^(data:|blob:|javascript:|mailto:|about:|tel:|sms:|urn:|#)/i;
-  var PREFIX = '/p/';
+  /* v2.6：根路径代理形式（cf-proxy-ex 代理方式 /https://target/...） */
+  var PROXYED_RE = /^\\/https?:\\/\\//i;
 
   function enc(abs) {
     var i = abs.indexOf('#');
-    if (i >= 0) return PREFIX + encodeURIComponent(abs.slice(0, i)) + abs.slice(i);
-    return PREFIX + encodeURIComponent(abs);
+    if (i >= 0) return '/' + abs.slice(0, i) + abs.slice(i);
+    return '/' + abs;
   }
 
   /* 裸路径兜底：worker 域上的非代理路径一律按当前页面的目标站（BASE origin）解析。
-     v2.2：不再读取 wp_last——多标签场景下其他标签页会把 wp_last 刷成别的站点，
-     导致本页漏网裸路径被导向错误的源；服务端路由的兜底仍使用 wp_last */
+     v2.2：不再读取 wp_last——多标签场景下其他标签页会把 wp_last 刷成别的站点；
+     服务端路由的兜底仍使用 wp_last */
   function bareToProxy(path) {
     return enc(TARGET_ORIGIN + path);
   }
@@ -1273,28 +1465,20 @@ const HOOK_JS = `
   function toProxy(u, base) {
     try {
       if (u == null) return u;
+      if (u instanceof URL) u = u.href;
       u = String(u);
       var t = u.trim();
       if (!t || SKIP.test(t)) return u;
-      /* 相对形式的代理路径：/p/ 后是完整目标 URL 则原样返回（防止二次编码），
-         否则视为裸路径按 wp_last 兜底。站点脚本把 DOM 里已重写的相对路径
-         再次赋值给 src/href 时会走到这里（v2.1 修复 Google 首页双重代理） */
-      if (t.indexOf(PREFIX) === 0 && t.indexOf('//') !== 0) {
-        var dec0 = t.slice(PREFIX.length);
-        try { dec0 = decodeURIComponent(dec0); } catch (e) {}
-        if (/^https?:/i.test(dec0)) return t;
-        return bareToProxy(t);
-      }
+      /* WebSocket scheme → http(s)（代理路径里不带 ws 字面量） */
+      if (/^ws(s?):\\/\\//i.test(t)) t = t.replace(/^ws(s?):\\/\\//i, function (m, s) { return s ? 'https://' : 'http://'; });
+      /* 已是根路径代理形式则幂等返回（防二次编码/重复前缀） */
+      if (PROXYED_RE.test(t)) return t;
       var abs = new URL(t, base || BASE).href;
       var ur = new URL(abs);
       if (ur.origin === ORIGIN) {
-        /* 本代理域：/p/ 后面是合法目标 URL 才视为已代理，否则按裸路径兜底 */
-        if (ur.pathname.indexOf(PREFIX) === 0) {
-          var rest = ur.pathname.slice(PREFIX.length);
-          var dec = rest;
-          try { dec = decodeURIComponent(rest); } catch (e) {}
-          if (/^https?:/i.test(dec)) return abs;
-        }
+        /* 本代理域：/https:// 后面是完整目标 URL 则视为已代理，
+           否则视为裸路径按当前页面目标站兜底 */
+        if (PROXYED_RE.test(ur.pathname)) return abs;
         return bareToProxy(ur.pathname + ur.search + ur.hash);
       }
       return enc(abs);
@@ -1302,6 +1486,8 @@ const HOOK_JS = `
   }
 
   function toSrcset(v) {
+    /* data:/blob: 候选内含逗号（内联 SVG 等），整体不处理 */
+    if (/^\\s*(data|blob):/i.test(v)) return v;
     return v.split(',').map(function (seg) {
       var s = seg.trim();
       if (!s) return '';
@@ -1342,9 +1528,10 @@ const HOOK_JS = `
     };
   } catch (e) {}
 
-  /* ---- setAttribute ---- */
+  /* ---- setAttribute（保存原生引用供 MutationObserver 使用） ---- */
+  var osa = null;
   try {
-    var osa = Element.prototype.setAttribute;
+    osa = Element.prototype.setAttribute;
     var REWRITE_ATTRS = /^(src|href|action|formaction|poster|data)$/i;
     Element.prototype.setAttribute = function (n, v) {
       try {
@@ -1377,6 +1564,78 @@ const HOOK_JS = `
     if (!ctor) return;
     ['src', 'href', 'action', 'poster', 'data', 'srcset'].forEach(function (p) { hookProp(ctor, p); });
   });
+
+  /* ---- MutationObserver：动态插入节点与属性修改的 URL 重写（cf-proxy-ex 手法） ----
+     innerHTML / insertAdjacentHTML 解析产生的属性不经过 setAttribute hook，
+     这里按 DOM 变更补一轮重写，并剥离动态加入的 integrity / crossorigin（SRI 必败） */
+  try {
+    var MO_ATTR = /^(src|href|action|formaction|poster|data)$/i;
+    function moEl(el) {
+      try {
+        if (!(el instanceof HTMLElement)) return;
+        if (el.hasAttribute('integrity')) el.removeAttribute('integrity');
+        if (el.hasAttribute('crossorigin')) el.removeAttribute('crossorigin');
+        /* 快照属性列表，避免遍历时写属性触发自身循环 */
+        var list = [];
+        for (var i = 0; i < el.attributes.length; i++) list.push(el.attributes[i].name);
+        for (var j = 0; j < list.length; j++) {
+          var name = list[j].toLowerCase();
+          var isSet = name === 'srcset' || name === 'imagesrcset';
+          if (!MO_ATTR.test(name) && !isSet) continue;
+          var raw = el.getAttribute(name);
+          var nv = isSet ? toSrcset(raw) : toProxy(raw);
+          if (nv && nv !== raw) osa.call(el, name, nv);
+        }
+      } catch (e) {}
+    }
+    function moTree(node, seen) {
+      if (!node || node.nodeType !== 1) return;
+      if (!seen.has(node)) { seen.add(node); moEl(node); }
+      if (!node.getElementsByTagName) return;
+      var kids = node.getElementsByTagName('*');
+      for (var i = 0; i < kids.length; i++) {
+        if (!seen.has(kids[i])) { seen.add(kids[i]); moEl(kids[i]); }
+      }
+    }
+    var mo = new MutationObserver(function (muts) {
+      try {
+        var seen = new Set();
+        for (var i = 0; i < muts.length; i++) {
+          var m = muts[i];
+          if (m.type === 'childList') {
+            for (var j = 0; j < m.addedNodes.length; j++) moTree(m.addedNodes[j], seen);
+          } else if (m.type === 'attributes' && !seen.has(m.target)) {
+            seen.add(m.target); moEl(m.target);
+          }
+        }
+      } catch (e) {}
+    });
+    mo.observe(document.documentElement || document, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['src', 'href', 'action', 'formaction', 'srcset', 'imagesrcset', 'poster', 'data', 'integrity', 'crossorigin'],
+    });
+  } catch (e) {}
+
+  /* ---- script 加载失败重试（cf-proxy-ex 手法） ----
+     integrity/CSP/地址漂移导致的 <script src> 失败：去 integrity、按代理地址重挂一次 */
+  try {
+    window.addEventListener('error', function (ev) {
+      try {
+        var el = ev.target || ev.srcElement;
+        if (!el || el.tagName !== 'SCRIPT' || !el.getAttribute('src')) return;
+        if (el.__wpRetried) return;
+        el.__wpRetried = true;
+        if (el.hasAttribute('integrity')) el.removeAttribute('integrity');
+        var fixed = toProxy(el.getAttribute('src'));
+        if (!fixed || fixed === el.getAttribute('src')) return;
+        var s = document.createElement('script');
+        s.src = fixed;
+        s.async = el.async; s.defer = el.defer;
+        s.__wpRetried = true;
+        (document.head || document.documentElement).appendChild(s);
+      } catch (e) {}
+    }, true);
+  } catch (e) {}
 
   /* ---- WebSocket 转发 ---- */
   try {
@@ -1414,6 +1673,62 @@ const HOOK_JS = `
     }
   } catch (e) {}
 
+  /* ---- __wpLocation：location 的可代理替身（cf-proxy-ex 的 ProxyLocation 手法） ----
+     服务端已把源码中的 window.location / document.location / location.href /
+     location.replace( / location.assign( / location= 替换为 __wpLocation 引用：
+     读 → 返回真实目标 URL（站点自检拿到正确值），写 → 经 toProxy 导航不逃逸 */
+  function makeProxyLocation(real) {
+    var PL = {};
+    function nav(mut) {
+      try {
+        var u = new URL(BASE);
+        mut(u);
+        real.href = toProxy(u.href);
+      } catch (e) {}
+    }
+    function def(prop, getV, setV) {
+      try {
+        Object.defineProperty(PL, prop, {
+          get: function () { try { return getV(new URL(BASE)); } catch (e) { return ''; } },
+          set: setV ? function (v) { nav(function (u) { setV(u, v); }); } : function () {},
+          configurable: true, enumerable: true,
+        });
+      } catch (e) {}
+    }
+    def('origin', function (u) { return u.origin; }, null);
+    def('protocol', function (u) { return u.protocol; }, function (u, v) { u.protocol = v; });
+    def('host', function (u) { return u.host; }, function (u, v) { u.host = v; });
+    def('hostname', function (u) { return u.hostname; }, function (u, v) { u.hostname = v; });
+    def('port', function (u) { return u.port; }, function (u, v) { u.port = v; });
+    def('pathname', function (u) { return u.pathname; }, function (u, v) { u.pathname = v; });
+    def('search', function (u) { return u.search; }, function (u, v) { u.search = v; });
+    def('hash', function (u) { return u.hash; }, function (u, v) { u.hash = v; });
+    try {
+      Object.defineProperty(PL, 'href', {
+        get: function () { return BASE; },
+        set: function (v) { try { real.href = toProxy(v); } catch (e) {} },
+        configurable: true, enumerable: true,
+      });
+    } catch (e) {}
+    PL.reload = function () { try { real.reload(); } catch (e) {} };
+    PL.replace = function (u) { try { real.replace(toProxy(u)); } catch (e) {} };
+    PL.assign = function (u) { try { real.assign(toProxy(u)); } catch (e) {} };
+    PL.toString = function () { return BASE; };
+    PL.valueOf = function () { return BASE; };
+    return PL;
+  }
+  function defLocation(obj, real) {
+    try {
+      Object.defineProperty(obj, '__wpLocation', {
+        get: function () { return makeProxyLocation(real); },
+        set: function (v) { try { real.href = toProxy(v); } catch (e) {} },
+        configurable: true,
+      });
+    } catch (e) {}
+  }
+  defLocation(window, window.location);
+  defLocation(document, window.location);
+
   /* ---- 全局 click 捕获：拦截未重写的绝对链接，防止导航逃逸出代理 ---- */
   try {
     document.addEventListener('click', function (ev) {
@@ -1425,7 +1740,7 @@ const HOOK_JS = `
         var href = a.getAttribute('href');
         if (!href) return;
         var t = href.trim();
-        if (!t || SKIP.test(t) || t.indexOf(PREFIX) === 0) return;
+        if (!t || SKIP.test(t) || PROXYED_RE.test(t)) return;
         var abs = new URL(t, BASE);
         if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return;
         ev.preventDefault();
@@ -1438,8 +1753,7 @@ const HOOK_JS = `
   /* ---- history.pushState / replaceState（SPA 路由） ----
      同时 hook 实例属性与 History.prototype；另对后插入的同源 iframe 的
      realm 也打补丁——iframe 全局里能拿到未 hook 的原生函数
-     （History.prototype.pushState.call(parent.history, ...) 绕过实例属性），
-     这是 YouTube 首页 URL 被改写成裸路径的根因 */
+     （History.prototype.pushState.call(parent.history, ...) 绕过实例属性） */
   function hookRealm(win) {
     try {
       if (!win || !win.History || win.__WP_REALM_HOOKED__) return;
@@ -1505,9 +1819,6 @@ const HOOK_JS = `
     });
     realmMo.observe(document.documentElement || document, { childList: true, subtree: true });
   } catch (e) {}
-
-  /* ---- location.assign / replace 为不可写数据属性（writable:false），
-     与 href 一样无法替换；逃逸兜底交给全局 click 捕获与相对路径解析 ---- */
 
   /* ---- document.URL / documentURI / baseURI 伪装为目标 URL ----
      baseURI 可能是实例自有属性，prototype 与实例双层覆盖 */
