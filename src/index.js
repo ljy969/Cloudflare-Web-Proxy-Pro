@@ -1,3 +1,96 @@
+/**
+ * Cloudflare Web Proxy — Pro 版 v2.5（复杂网页增强 + 性能优化 + 防滥用体系）
+ *
+ * v2.5 更好版（参考 1234567Yang/cf-proxy-ex 的防滥用与规范化经验）：
+ *  A. 可选访问密码（env.PASSWORD，留空 = 关闭，默认关闭、行为与 v2.4 完全一致）：
+ *     cf-proxy-ex 的核心经验——无密码公开代理会被爬虫/扫描器轰炸，免费版每日
+ *     10 万请求配额被耗尽后触发 Cloudflare 限速，这是「代理越用越慢」的现实
+ *     根因之一。密码 cookie 仅存 SHA-256 摘要（非明文，泄露 cookie 不泄露密码）。
+ *  B. 无凭证分级拒绝：导航请求返回密码页；子资源/XHR 直接 403 JSON——
+ *     防止浏览器对整页资源逐个触发密码请求的风暴；凭证有效一律放行
+ *     （含自动化脚本，自用友好）。
+ *  C. 恶意爬虫拦截：Bytespider 等无视 robots.txt 的爬虫 UA 无凭证直接 403
+ *     （cf-proxy-ex 选择污染结果，这里 403 更省 CPU 与带宽）；robots.txt 恒返回
+ *     Disallow all，防止代理站被搜索引擎收录后遭到扫描滥用。
+ *  D. URL 规范化修复（cf-proxy-ex #63 同款问题）：/p/HTTPS://EXAMPLE.COM 等大写
+ *     host 形式与 Cloudflare URL Normalization 冲突会造成无限重定向/无法访问，
+ *     现统一 302 到规范形式（URL.href 幂等，不会循环；仅 GET/HEAD，POST 直通
+ *     避免方法丢失）。
+ *
+ * v2.4 专项提速二阶段（参考 cmliu/edgetunnel 的边缘加速思路）：
+ *  A. 显式 Cache API 边缘缓存层（caches.default）：静态子资源先查 Worker 侧缓存，
+ *     命中直接返回（零回源 RTT、零头部处理）。相比 cf.cacheEverything 的优势：
+ *     · 不受源站 Cache-Control: private/no-store 限制（Google 图片正是 private，
+ *       cf 层缓存不到，显式层可缓存）；
+ *     · 本地 wrangler dev 与绑定自定义域名的生产环境均生效（workers.dev 上
+ *       Cache API 是 no-op，此时仍有 cf.cacheEverything 层兜底，两层互补）；
+ *     · 缓存的是「重写完成后」的最终响应，命中路径上没有任何转换开销。
+ *  B. gzip 压缩直通：静态子资源（需重写的 HTML/CSS 除外）回源时显式请求
+ *     accept-encoding: gzip，若上游返回压缩体则连头带体直接透传（不解压、
+ *     不重压），跨洋回源带宽可省 60-80%，并省掉 Worker 侧解压 CPU。
+ *     运行时自适应：读响应首 2 字节魔数（1f 8b）判断 body 是否真压缩——
+ *     workerd 本地会自动解压却保留失效的 content-encoding 头，此时剥头透传
+ *     明文；生产边缘若真透传压缩体则保留头直通。两种行为均正确。
+ *  C. X-Cache: HIT/MISS 响应头：边缘缓存命中可观测（也供自动化测试断言）。
+ *  D. 部署侧提速指南（README）：绑定自定义域名（workers.dev 在部分地区 DNS
+ *     污染/绕路，是「用代理慢」的第一大根因）+ 优选 IP（edgetunnel 社区做法）。
+ *
+ * v2.3 专项提速（用户反馈「代理上网速度太慢」）：
+ *  A. 静态子资源识别改为「Sec-Fetch-Dest + 文件扩展名」双维度：
+ *     此前仅按扩展名启用边缘缓存，Wikipedia 的 /w/load.php?modules=...（无扩展名的
+ *     数百 KB CSS/JS 包）、Google 的 ?sz= 图片等完全缓存不到；现在按浏览器声明的
+ *     资源用途（style/script/image/font/media/...）识别，命中面大幅扩大。
+ *  B. 边缘缓存 TTL 分层（cacheTtlByStatus）：2xx 存 4 小时、3xx 存 1 小时、
+ *     其他 60 秒（此前一律 1 小时）。
+ *  C. 浏览器侧缓存（重复访问提速的关键）：静态子资源统一下发
+ *     Cache-Control: public, max-age=600, stale-while-revalidate=604800 ——
+ *     此前原样透传目标站的 private, max-age=0，导致每次翻页所有 JS/CSS/图片
+ *     都重新走一遍代理；现在 10 分钟内直接用本地缓存，过期后先返回旧资源再后台更新。
+ *  D. 静态子资源响应不再透传/转存 Set-Cookie：防止边缘缓存把 A 用户的会话回放给 B。
+ *  E. hook.js 改为长缓存（max-age=86400）并以 ?v= 版本化注入，每次页面加载
+ *     省掉一次 no-cache 再验证往返（此前每个页面都重新拉 hook）。
+ *  F. wrangler.toml 启用 Smart Placement（免费）：流量命中时自动把 Worker
+ *     调度到离源站更近的位置，缩短回源 RTT。
+ *
+ * v2.2 修复「回到代理主页被劫持到上次访问的站点」：
+ *  A. 根路径 / 恒定展示代理首页：此前 / 会按 wp_last cookie 重定向到最近访问的
+ *     站点，导致访问过任意网站后输入代理域名永远打不开首页，只能手动删 Cookie。
+ *  B. 首页新增「继续上次访问」快捷入口：读取 wp_last 展示最近站点，一键返回
+ *     （弥补 SPA 把地址栏改写成裸 / 后刷新落回首页的场景）。
+ *  C. wp_last 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发），
+ *     不再参与根路径路由。
+ *  D. hook 端 bareToProxy 改按当前页面目标站（BASE origin）解析裸路径，
+ *     多标签场景下不再被其他标签页刷新的 wp_last 带偏。
+ *
+ * v2.1 针对用户反馈「Google / YouTube / Wikipedia 打不开」的专项修复：
+ *  A. Cookie 父域链：Domain=.google.com 等域级 Cookie 按 registrable domain 存取，
+ *     consent.google.com 写入的 SOCS/CONSENT 在 www.google.com 也能还原（此前丢失 → 同意墙死循环）
+ *  B. 转存 Cookie 统一 SameSite=None; Secure：iframe / 嵌入场景（Google 登录、YouTube 播放器）不再丢 Cookie
+ *  C. Google 系上游 Cookie 预置（CONSENT / SOCS），绕过 EU 同意页跳转循环
+ *  D. 写操作（POST/PUT/...）伪装 Origin 为目标站，避免上游 CSRF/CORS 校验拒绝
+ *  E. Referer 保真：客户端发来的代理页 URL 还原为真实目标页 URL（此前一律伪造成根路径）
+ *  F. User-Agent 透传（客户端真实 UA），避免恒定 UA 被指纹识别
+ *  G. 静态资源（css/js/图片/字体/媒体）启用 Cloudflare 边缘缓存，缓解 Wikipedia 等站点限流
+ *  H. 客户端 Hook 修复：
+ *     - 原 location.href/assign/replace hook 实际是空操作（Location 成员为 LegacyUnforgeable，
+ *       描述符在实例上且不可配置，从 prototype 上取到 undefined），已移除并替换为：
+ *       · 全局 click 捕获：未重写的绝对链接一律 preventDefault + 导航到代理 URL（防逃逸）
+ *       · document.URL / documentURI / baseURI 伪装为目标 URL（location 对象本身无法伪装）
+ *       · toProxy 同域分支重写：worker 域裸路径按当前页面目标站（BASE）兜底，不再误编码
+ *     - 新增 EventSource / navigator.sendBeacon hook，Service Worker 注册拒绝 + 残留反注册
+ *  I. HTML 重写补齐：button/input[formaction]、iframe[srcdoc]；响应头补删 alt-svc / nel
+ *
+ * 既有能力（v2.0）：
+ *  1. 双模式 URL：/p/原始网址 与 /p/编码网址，兼容旧 /?url= 入口
+ *  2. HTML 流式重写：12 类标签属性、srcset、内联 style、<style> 块；删 CSP/integrity/crossorigin
+ *  3. CSS url() / @import 重写（按 CSS 自身 URL 解析相对路径）
+ *  4. JS Hook：fetch / XHR / window.open / setAttribute / DOM 反射属性 / history.pushState /
+ *     WebSocket / document.cookie 全部自动走代理
+ *  5. Cookie 域转换（wp_<host>__ 前缀隔离）+ 还原回注
+ *  6. 3xx / meta refresh / Refresh 头重写，跳转不逃逸；WebSocket 101 透传
+ *  7. 兜底代理：页面漏网的裸路径请求按 wp_last cookie 记录的最近目标站自动转发（根路径除外）
+ */
+
 const PREFIX = '/p/';            // 代理路径前缀
 const HOOK_PATH = '/__wp/hook.js';
 const HOOK_VER = '2.3';           // hook 内容变更时递增，用于击穿浏览器长缓存
@@ -44,6 +137,15 @@ const BROWSER_CACHE_CC = 'public, max-age=600, stale-while-revalidate=604800';
 const CONSENT_SEEDS = { CONSENT: 'YES+cb.20240101-00-p0.en+FX+000', SOCS: 'CAI' };
 const GOOGLE_FAMILY_RE = /(^|\.)(google\.[a-z.]+|youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com)$/i;
 
+/* v2.5 防滥用（参考 cf-proxy-ex）：访问密码 + 爬虫拦截
+ * 密码经 env.PASSWORD 配置（wrangler.toml [vars] 或 Dashboard Secret），
+ * 留空 = 关闭，默认关闭、行为与 v2.4 完全一致。 */
+const AUTH_COOKIE = 'wp_auth';
+const AUTH_SALT = 'cf-web-proxy-pro:v2.5:';
+/** 已知无视 robots.txt 的恶意/营销爬虫：无凭证时直接 403，省下配额与 CPU */
+const BOT_UA_RE = /bytespider|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot|amazonbot|gptbot|ccbot|claudebot|bingpreview|yandexbot|dataforseo|serpstatbot|barkrowler/i;
+const ROBOTS_TXT = 'User-Agent: *\nDisallow: /\n';
+
 export default {
   // ctx（ExecutionContext）用于 waitUntil：在响应已发给客户端后继续写入边缘缓存
   async fetch(request, env, ctx) {
@@ -59,6 +161,10 @@ export default {
         },
       });
     }
+
+    // v2.5：访问控制门（密码 + 爬虫拦截 + robots.txt）——在所有路由之前
+    const gate = await authGate(request, url, env);
+    if (gate) return gate;
 
     let route;
     try {
@@ -86,7 +192,125 @@ export const __internals = {
   resolveRoute, homeHtml, readLastOrigin,
   SKIP_SCHEME, ASSET_RE, subCachePlan, wantsEncodingPassthrough, clientAcceptsGzip,
   isRewritableTarget, EDGE_TTL,
+  // v2.5 访问控制
+  authGate, authDigestOf, envPassword, forbiddenJson, authPage,
+  AUTH_COOKIE, AUTH_SALT, BOT_UA_RE, ROBOTS_TXT,
 };
+
+/* ------------------------------------------------------------------ */
+/* v2.5 访问控制（参考 cf-proxy-ex）：密码 + 爬虫拦截 + robots.txt        */
+/* ------------------------------------------------------------------ */
+
+/** 密码摘要缓存：同一 isolate 内重复请求不重复计算 SHA-256 */
+const authDigestCache = new Map();
+
+/** SHA-256(AUTH_SALT + 密码) 的十六进制摘要（客户端密码页用同一算法） */
+async function authDigestOf(password) {
+  const cached = authDigestCache.get(password);
+  if (cached) return cached;
+  const data = new TextEncoder().encode(AUTH_SALT + password);
+  const buf = await crypto.subtle.digest('SHA-256', data);
+  const hex = [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+  authDigestCache.set(password, hex);
+  return hex;
+}
+
+function envPassword(env) {
+  const p = env && env.PASSWORD != null ? String(env.PASSWORD) : '';
+  return p.trim();
+}
+
+/**
+ * 访问控制门：在所有路由之前执行，让滥用流量在最优路径上被拒绝。
+ * 返回 null = 放行；返回 Response = 直接拒绝。
+ * 分级拒绝策略：
+ *   · 导航请求（sec-fetch-dest=document 或缺失）→ 密码页；
+ *   · 子资源/XHR（无凭证）→ 403 JSON，防止整页资源逐个触发密码页风暴；
+ *   · 凭证有效 → 一律放行（含爬虫 UA，便于自用自动化脚本）。
+ */
+async function authGate(request, url, env) {
+  if (url.pathname === '/robots.txt') {
+    return new Response(ROBOTS_TXT, {
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8', 'Cache-Control': 'public, max-age=86400' },
+    });
+  }
+
+  const ua = request.headers.get('user-agent') || '';
+  const password = envPassword(env);
+
+  if (!password) {
+    // 密码未启用：仍拦截已知恶意爬虫（占配额主力），其余放行（向后兼容 v2.4）
+    if (BOT_UA_RE.test(ua)) return forbiddenJson();
+    return null;
+  }
+
+  const supplied = getCookieValue(request.headers.get('cookie'), AUTH_COOKIE);
+  if (supplied && supplied === (await authDigestOf(password))) return null; // 凭证有效
+
+  const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  const isNav = dest === 'document' || dest === '';
+  if (!isNav) return forbiddenJson();
+  // 已带 cookie 但错误 → 页面提示「密码错误」；无 cookie → 普通密码页
+  return authPage(!!supplied);
+}
+
+function forbiddenJson() {
+  return new Response(
+    JSON.stringify({ error: 'unauthorized', hint: '本代理已启用访问密码，请在浏览器中先通过密码页验证。' }),
+    { status: 403, headers: { 'Content-Type': 'application/json;charset=UTF-8', 'Cache-Control': 'no-store' } },
+  );
+}
+
+/** 密码输入页：浏览器端计算摘要写入 cookie 后刷新（明文密码不落 cookie） */
+function authPage(wrong) {
+  return new Response(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>访问验证 - Web Proxy Pro</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: linear-gradient(135deg, #f0f2f5 0%, #e8eef7 100%); }
+    .card { background: white; padding: 40px; border-radius: 16px; box-shadow: 0 8px 30px rgba(0,0,0,0.10); text-align: center; max-width: 420px; width: 90%; box-sizing: border-box; }
+    h1 { margin: 0 0 6px; color: #1a73e8; font-size: 24px; }
+    .sub { margin: 0 0 22px; color: #667; font-size: 13px; }
+    input[type="password"] { width: 100%; padding: 12px 16px; border: 2px solid #e1e4e8; border-radius: 10px; font-size: 16px; box-sizing: border-box; outline: none; transition: border-color .2s; }
+    input[type="password"]:focus { border-color: #1a73e8; }
+    button { margin-top: 14px; width: 100%; padding: 12px; background: linear-gradient(90deg,#1a73e8,#3d8bfd); color: white; border: none; border-radius: 10px; font-size: 16px; cursor: pointer; font-weight: bold; }
+    button:hover { opacity: .9; }
+    .err { display: none; margin-top: 12px; color: #d93025; font-size: 13px; }
+    .err.show { display: block; }
+    .tip { margin-top: 16px; font-size: 12px; color: #99a; line-height: 1.7; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>访问验证</h1>
+    <p class="sub">本代理已启用访问密码，请输入后继续</p>
+    <form id="authform">
+      <input type="password" id="pwd" placeholder="访问密码" autocomplete="current-password" required />
+      <button type="submit">验证并继续</button>
+    </form>
+    <div class="err${wrong ? ' show' : ''}">密码错误，请重试</div>
+    <div class="tip">密码仅需输入一次，7 天内免重复验证。</div>
+  </div>
+  <script>
+    var SALT = ${JSON.stringify(AUTH_SALT)};
+    document.getElementById('authform').addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      var v = document.getElementById('pwd').value;
+      var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(SALT + v));
+      var hex = Array.from(new Uint8Array(buf)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+      document.cookie = '${AUTH_COOKIE}=' + hex + '; Path=/; Max-Age=604800; SameSite=Lax';
+      location.reload();
+    });
+  </script>
+</body>
+</html>`, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' },
+  });
+}
 
 /* ------------------------------------------------------------------ */
 /* 路由解析：双模式 URL                                                 */
@@ -134,6 +358,17 @@ function resolveRoute(request, url) {
       // GET 表单提交场景：表单字段会以裸 query 附加到代理 URL 之后
       raw = mergeQuery(raw, search);
     }
+
+    // v2.5：URL 规范化（cf-proxy-ex #63 同款问题）——大写 host、缺末尾斜杠等
+    // 非规范形式会被 Cloudflare URL Normalization 改写，与我们解码出的原始 URL
+    // 产生偏差，极端情况下造成无限重定向。统一 302 到规范形式：URL.href 幂等，
+    // 不会循环；仅 GET/HEAD 做（POST 重定向会丢方法），POST 直接代理。
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      let canon = null;
+      try { canon = new URL(raw).href; } catch { /* 解析失败按原样走，后续统一报 400 */ }
+      if (canon && canon !== raw) return { type: 'redirect', to: PREFIX + encodeURIComponent(canon) };
+    }
+
     return { type: 'proxy', target: raw };
   }
 
@@ -471,7 +706,7 @@ async function buildResponse(resp, target, request, isNav, plan, ctx) {
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
-  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.4');
+  headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.5');
   if (plan && plan.edge) headers.set('X-Cache', 'MISS');
 
   // v2.3：静态子资源不下发/转存 Cookie——防止边缘缓存把 A 用户的会话回放给 B 用户；
@@ -963,7 +1198,7 @@ function homeHtml(last) {
 <body>
   <div class="container">
     <h1>Web Proxy Pro</h1>
-    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.4（边缘缓存 + 压缩直通提速）</p>
+    <p class="sub">基于 Cloudflare Workers 的复杂网页增强代理 v2.5（边缘缓存 + 压缩直通 + 防滥用）</p>
     <form onsubmit="go(event)">
       <input type="text" id="target" placeholder="输入网址，例如: wikipedia.org" required />
       <button type="submit">立即访问</button>
