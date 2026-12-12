@@ -17,6 +17,10 @@ mode = "smart"
 [vars]
 PASSWORD = ""
 
+# v2.7：额外封禁的域名（逗号分隔，含子域名）；留空即可。
+# 目标守卫始终拒绝内网/回环/元数据地址与代理自身域名。
+BLOCKED_HOSTS = ""
+
 # 如需绑定自定义域名，取消下面注释并修改
 # routes = [
 #   { pattern = "proxy.yourdomain.com", custom_domain = true }

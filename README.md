@@ -6,7 +6,7 @@
 
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-f6821f?style=flat&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
 ![Serverless](https://img.shields.io/badge/Runtime-Serverless-52657B?style=flat)
-[![README v2.6](https://img.shields.io/badge/README-v2.6-4169E1?style=flat)](#更新日志)
+[![README v2.7](https://img.shields.io/badge/README-v2.7-4169E1?style=flat)](#更新日志)
 [![MIT License](https://img.shields.io/badge/MIT-License-168569?style=flat)](./LICENSE)
 
 [项目演示](#项目演示)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)　·　[使用指南](#使用指南)　·　[安全与限制](#安全与限制)　·　[English](#english-summary)
@@ -160,6 +160,16 @@ https://proxy.example.org/https://example.com/
 - 仅用于学习、开发调试和经授权的合法用途。使用者须遵守当地法律、[Cloudflare 服务条款](https://www.cloudflare.com/terms/)及目标站点规则，并自行承担使用责任。
 
 ## 更新日志
+
+**v2.7** · 安全与稳定性加固：新增目标地址守卫、上游超时、恒定时间密码比较、请求头清理、`X-Robots-Tag`，并新增 `npm test` 单元测试。
+
+- **目标守卫**：拒绝回环、内网、链路本地与元数据地址，拒绝单段主机名与代理自身（主机 + 端口）；可用 `BLOCKED_HOSTS` 追加封禁域名。
+- **上游超时**：等待响应头最多 25 秒，超时返回明确的 502 提示；响应头到达后不再计时，大文件不受影响。
+- **访问密码**：摘要比对改为恒定时间算法。
+- **本地联调**：`ALLOW_PRIVATE_TARGETS=true` 仅放宽内网检查，供 `wrangler dev` 使用，**线上请勿设置**。
+- **已知限制**：Workers 无法在 DNS 解析后检查 IP；本版未加入速率限制。
+- **测试**：`npm test`（守卫与密码比较，7 项）。
+
 
 **v2.6** · 以根路径加完整网址作为主要入口，保留旧链接兼容性，改进页面跳转、动态内容和脚本加载的处理。
 
