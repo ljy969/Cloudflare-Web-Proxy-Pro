@@ -153,6 +153,7 @@ const STRIP_REQ_HEADERS = new Set([
   'sec-ch-ua', 'sec-ch-ua-mobile', 'sec-ch-ua-platform',
   'accept-encoding', 'content-length', 'connection', 'keep-alive',
   'upgrade-insecure-requests',
+  'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding',
 ]);
 // upstream 响应中需要删除的头（防止浏览器侧拦截代理页面）
 const STRIP_RESP_HEADERS = [
@@ -184,6 +185,88 @@ const AUTH_SALT = 'cf-web-proxy-pro:v2.5:';
 /** 已知无视 robots.txt 的恶意/营销爬虫：无凭证时直接 403，省下配额与 CPU */
 const BOT_UA_RE = /bytespider|petalbot|semrushbot|ahrefsbot|mj12bot|dotbot|amazonbot|gptbot|ccbot|claudebot|bingpreview|yandexbot|dataforseo|serpstatbot|barkrowler/i;
 const ROBOTS_TXT = 'User-Agent: *\nDisallow: /\n';
+
+/* v2.7 安全与稳定性加固（借鉴 bare-server-worker 的头部白名单与 OmniBox 的环境变量配置思路）
+ * - UPSTREAM_TIMEOUT_MS：只限制「等待响应头」阶段，响应头到达后清除计时器，大视频正文不受影响；
+ * - 目标守卫：拒绝回环 / 内网 / 链路本地 / 元数据地址、单段主机名、代理自身域名（防止循环转发耗尽配额）；
+ * - env.BLOCKED_HOSTS：逗号分隔的额外封禁域名（含子域名）；
+ * - env.ALLOW_PRIVATE_TARGETS='true'：仅放宽内网地址检查，供本地 wrangler dev 联调，线上请勿设置。 */
+const UPSTREAM_TIMEOUT_MS = 25000;
+const PRIVATE_HOST_SUFFIX_RE = /\.(?:local|localhost|internal|lan|home\.arpa|intranet|corp)$/i;
+const METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata', 'instance-data']);
+
+function parseIPv4(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  return parts.every((n) => n <= 255) ? parts : null;
+}
+
+function isPrivateIPv4([a, b]) {
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||   // CGNAT
+    (a === 198 && (b === 18 || b === 19));  // 基准测试网段
+}
+
+function isPrivateIPv6(host) {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h.includes(':')) return false;
+  if (h === '::' || h === '::1') return true;
+  if (/^fe[89ab]/.test(h) || /^f[cd]/.test(h)) return true; // 链路本地 / ULA
+  // IPv4 映射地址：URL 会规范化为十六进制（::ffff:7f00:1），两种写法都要识别
+  let m = /^::ffff:(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (m) return isPrivateIPv4(m.slice(1).map(Number));
+  m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+  if (m) {
+    const hi = parseInt(m[1], 16);
+    const lo = parseInt(m[2], 16);
+    return isPrivateIPv4([hi >> 8, hi & 255, lo >> 8, lo & 255]);
+  }
+  return false;
+}
+
+/** 返回拒绝原因（字符串）；允许则返回 null。只做主机名与字面量判断，DNS 解析后的内网地址由 Cloudflare 出口网络兜底。 */
+function targetBlockReason(target, selfHost, env) {
+  if (!/^https?:$/.test(target.protocol)) return '仅支持 http/https 目标';
+  const host = target.hostname.toLowerCase();
+  if (!host) return '目标地址缺少主机名';
+  if (target.host.toLowerCase() === selfHost) return '目标指向代理自身，已拒绝以防止循环转发';
+  const extra = String((env && env.BLOCKED_HOSTS) || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (extra.some((d) => host === d || host.endsWith('.' + d))) return '目标域名已被管理员封禁';
+  if (String((env && env.ALLOW_PRIVATE_TARGETS) || '').toLowerCase() === 'true') return null;
+  if (isPrivateIPv6(host)) return '目标为内网或回环地址';
+  if (host.includes(':')) return null; // 公网 IPv6 字面量
+  const v4 = parseIPv4(host);
+  if (v4) return isPrivateIPv4(v4) ? '目标为内网、回环或保留地址' : null;
+  if (!host.includes('.')) return '目标为单段主机名（可能指向内网）';
+  if (PRIVATE_HOST_SUFFIX_RE.test(host) || METADATA_HOSTS.has(host)) return '目标为内网或本地主机名';
+  return null;
+}
+
+/** 恒定时间比较，避免通过响应时间逐位猜测访问摘要 */
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** 仅限制「等待响应头」阶段；响应头到达后清除计时器，正文流式传输不受影响 */
+async function fetchUpstream(href, init, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(href, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (ctrl.signal.aborted) throw new Error(`上游 ${Math.round(ms / 1000)} 秒内无响应`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default {
   // ctx（ExecutionContext）用于 waitUntil：在响应已发给客户端后继续写入边缘缓存
@@ -218,7 +301,7 @@ export default {
       case 'redirect': return Response.redirect(new URL(route.to, url).href, 302);
       case 'notfound': return simplePage(404, '404 Not Found', '没有可代理的目标：请先通过首页访问某个网站，或使用 /https://example.com 形式。');
       case 'bad':      return simplePage(400, '400 Bad Request', route.msg);
-      case 'proxy':    return handleProxy(request, route.target, ctx);
+      case 'proxy':    return handleProxy(request, route.target, ctx, env);
       default:         return simplePage(500, '内部错误', '未知路由');
     }
   },
@@ -226,6 +309,7 @@ export default {
 
 /* 供 Node 单元测试导入（wrangler 运行时会忽略多余命名导出） */
 export const __internals = {
+  targetBlockReason, safeEqual, parseIPv4, isPrivateIPv4, isPrivateIPv6,
   hostKey, convertSetCookie, restoreCookies, seedUpstreamCookies, upstreamReferer,
   proxyUrl, rewriteUrlAttr, rewriteCSSText, rewriteRefresh, rewriteSrcdoc, mergeQuery,
   resolveRoute, homeHtml, readLastOrigin,
@@ -287,7 +371,7 @@ async function authGate(request, url, env) {
   }
 
   const supplied = getCookieValue(request.headers.get('cookie'), AUTH_COOKIE);
-  if (supplied && supplied === (await authDigestOf(password))) return null; // 凭证有效
+  if (supplied && safeEqual(supplied, await authDigestOf(password))) return null; // 凭证有效
 
   const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
   const isNav = dest === 'document' || dest === '';
@@ -726,7 +810,7 @@ function mergeQuery(target, search) {
 /* 代理主流程                                                          */
 /* ------------------------------------------------------------------ */
 
-async function handleProxy(request, targetUrlStr, ctx) {
+async function handleProxy(request, targetUrlStr, ctx, env) {
   let target;
   try {
     target = new URL(targetUrlStr);
@@ -736,6 +820,8 @@ async function handleProxy(request, targetUrlStr, ctx) {
   if (!/^https?:$/.test(target.protocol)) {
     return simplePage(400, '400 Bad Request', '仅支持 http/https 目标');
   }
+  const blocked = targetBlockReason(target, new URL(request.url).host.toLowerCase(), env);
+  if (blocked) return simplePage(403, '403 目标被拒绝', blocked);
 
   try {
     // ---- 构造 upstream 请求头（伪装为浏览器直连） ----
@@ -783,7 +869,7 @@ async function handleProxy(request, targetUrlStr, ctx) {
     }
 
     // WebSocket 升级请求原样转发（Cloudflare Workers 支持 101 透传）
-    const resp = await fetch(target.href, init);
+    const resp = await fetchUpstream(target.href, init, UPSTREAM_TIMEOUT_MS);
     // 仅导航请求允许更新 wp_last，避免子资源请求把兜底站点刷成第三方域
     const sfDest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
     const isNav = sfDest === 'document' || sfDest === '';
@@ -796,6 +882,7 @@ async function handleProxy(request, targetUrlStr, ctx) {
 async function buildResponse(resp, target, request, isNav, plan, ctx) {
   const headers = new Headers(resp.headers);
   for (const k of STRIP_RESP_HEADERS) headers.delete(k);
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS');
   headers.set('X-Proxy-By', 'CF-Web-Proxy-Pro/2.6');
