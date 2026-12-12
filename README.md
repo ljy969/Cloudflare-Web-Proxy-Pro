@@ -1,378 +1,193 @@
+<div align="center">
+
 # Cloudflare Web Proxy Pro
 
-<p align="center">
-  <img src="https://img.shields.io/badge/platform-Cloudflare%20Workers-orange" alt="platform">
-  <img src="https://img.shields.io/badge/runtime-serverless-blue" alt="serverless">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
-  <img src="https://img.shields.io/badge/cost-free-brightgreen" alt="free">
-</p>
+基于 **Cloudflare Workers** 的无服务器 Web 代理。在浏览器里输入网址即可访问页面，无需自建 VPS。
 
-一个基于 **Cloudflare Workers** 的免费、无服务器（Serverless）Web 代理。
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-f6821f?style=flat&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
+![Serverless](https://img.shields.io/badge/Runtime-Serverless-52657B?style=flat)
+[![README v2.6](https://img.shields.io/badge/README-v2.6-4169E1?style=flat)](#更新日志)
+[![MIT License](https://img.shields.io/badge/MIT-License-168569?style=flat)](./LICENSE)
 
-[English](#english) | 简体中文
+[项目演示](#项目演示)　·　[核心功能](#核心功能)　·　[快速开始](#快速开始)　·　[使用指南](#使用指南)　·　[安全与限制](#安全与限制)　·　[English](#english-summary)
 
-> **v2.6 更新
->
-> 1. **根路径原始 URL 主入口**（cf-proxy-ex 的签名用法）：`https://代理域名/https://目标站/任意路径`
->    直接代理，URL 可读、可直接拼接；页面内无前导斜杠的相对地址由浏览器天然解析到正确
->    目标。无协议形式 `/example.com/a` 自动 302 补 https；`/p/编码` 与 `/?url=` 保留为
->    兼容入口（GET 302 到根路径规范形式，POST 直通防方法丢失）；首页表单/快捷入口
->    同步改为根路径用法（cf-proxy-ex 体验）。
-> 2. **源码级 location 替换 + `__wpLocation` 替身**（cf-proxy-ex 的 ProxyLocation 手法）：
->    `window.location` 全部成员是 [LegacyUnforgeable]，页面 JS 无法 hook，
->    「location.href = 绝对地址」必然逃逸。服务端把 HTML（≤2MB）与 JS（≤4MB）源码中的
->    `window.location` / `document.location` / `location.href` / `location.replace(` /
->    `location.assign(` / `location=` 替换为 `__wpLocation`（带标识符边界断言，不破坏
->    `obj.location` 与字符串字面量）：读 → 返回真实目标 URL，写 → 经代理导航永不逃逸。
->    大 HTML（>2MB）保持流式重写不受影响；重写后的 JS 副本仍进边缘缓存，热路径零开销。
-> 3. **MutationObserver 动态重写**：innerHTML / insertAdjacentHTML 解析产生的属性不走
->    setAttribute hook，监听 documentElement 子树动态补一轮 URL 重写，并剥离动态加入的
->    `integrity` / `crossorigin`（SRI 校验必败）。
-> 4. **script 加载失败重试**：error 捕获阶段对失败的 `<script src>` 去 integrity、
->    重写地址后重挂一次，抢救被 SRI/CSP 拦截的关键脚本。
-> 5. 保留 v2.3-v2.5 全部能力（三层缓存 / gzip 自适应 / Cookie 父域链 / Consent 预置 /
->    WebSocket / 防滥用）。性能基准与 v2.5 持平（热路径全部在噪声范围内）。
+</div>
 
-> **v2.5 更新**
->
-> 1. **可选访问密码**（`env.PASSWORD`，留空 = 关闭，默认关闭、行为与 v2.4 完全一致）：
->    cf-proxy-ex 的核心经验——无密码公开代理会被爬虫/扫描器轰炸，免费版每日 10 万
->    请求配额被耗尽后触发 Cloudflare 限速，这是「代理越用越慢」的现实根因之一。
->    密码 cookie 仅存 SHA-256 摘要（非明文，泄露 cookie 不泄露密码），输入一次 7 天免验证；
-> 2. **无凭证分级拒绝**：导航请求返回密码页；子资源/XHR 直接 403 JSON——防止浏览器
->    对整页资源逐个触发密码请求的风暴；凭证有效一律放行（自用自动化脚本友好）；
-> 3. **恶意爬虫拦截**：Bytespider 等无视 robots.txt 的爬虫 UA 无凭证直接 403
->    （cf-proxy-ex 选择污染结果，这里 403 更省 CPU 与带宽）；`robots.txt` 恒返回
->    `Disallow all`，防止代理站被搜索引擎收录后遭到扫描；
-> 4. **URL 规范化修复**（cf-proxy-ex #63 同款问题）：`/p/HTTPS://EXAMPLE.COM` 等大写
->    host 形式与 Cloudflare URL Normalization 冲突会造成无限重定向/无法访问，
->    现统一 302 到规范形式（幂等不循环，仅 GET/HEAD，POST 直通避免方法丢失）；
-> 5. 密码开启时经本地 wrangler + 真实无头浏览器端到端验证（摘要 cookie 写入、
->    错误密码提示、免验证重访），性能基准与 v2.4 持平（密码关闭时仅多 1 次 UA 正则）。
+## 项目演示
 
-> **v2.4 更新（专项提速二阶段，参考 cmliu/edgetunnel 的边缘加速思路）**
->
-> 1. 显式 Cache API 边缘缓存层（`caches.default`）：静态子资源先查 Worker 侧缓存，
->    命中直接返回重写完成的最终副本（零回源 RTT、零处理开销），不受源站
->    `Cache-Control: private` 限制（Google 图片正是 private）；本地 dev、绑定
->    自定义域名的生产环境均生效（workers.dev 上 Cache API 为 no-op，由
->    cf.cacheEverything 层兜底，两层互补）；
-> 2. gzip 压缩直通：非重写类静态子资源回源时请求 gzip，若上游返回压缩体则
->    连头带体透传（不解压、不重压），跨洋回源带宽可省 60-80%；读响应首 2 字节
->    魔数自适应——生产/本地对 content-encoding 处理差异下均正确；
-> 3. `X-Cache: HIT/MISS` 响应头可观测；缓存命中路径零转换开销；
-> 4. 实测（模拟 150ms 源站 RTT 的受控实验）：热访问单资源 153.8ms → 2.4ms
->    （约 64 倍）；整页加载（页面+5 资源）205-295ms → 50-53ms（约 4-5 倍）。
->
-> **部署侧提速（重要）**：`*.workers.dev` 在国内部分网络下 DNS 污染/绕路严重，
-> 是「用代理慢」的第一大根因 —— 参考下方「部署侧提速指南」绑定自定义域名 + 优选 IP。
+| 视频速览 | 首页截图 |
+| :---: | :---: |
+| [<img src="./docs/demo.gif" width="480" alt="动图：从首页输入网址，再查看不同站点的页面效果">][watch] | [<img src="./docs/preview.png" width="480" alt="Web Proxy 首页的输入框与立即访问按钮">](./docs/preview.png) |
 
-> **v2.3 更新（专项提速一阶段）**
->
-> 1. 浏览器缓存：静态子资源统一下发 `Cache-Control: public, max-age=600, stale-while-revalidate=604800`，
->    翻页/回退不再逐个回源拉取 JS/CSS/图片（本地实测二次加载 8/10 资源命中缓存，耗时降为 1/3）；
-> 2. 边缘缓存按「Sec-Fetch-Dest + 扩展名」双维度识别：Wikipedia `/w/load.php` 这类无扩展名大包、
->    Google `?sz=` 图片首次可缓存，TTL 分层（2xx 存 4h / 3xx 1h / 其他 60s）；
-> 3. 静态子资源不再透传 Set-Cookie（防边缘缓存串号）；hook.js 改长缓存 + `?v=` 版本化注入；
-> 4. `wrangler.toml` 启用 Smart Placement（免费）：自动把 Worker 调度到离源站更近的节点；
-> 5. 详见下方「性能优化说明」（含 workers.dev 域名慢、建议绑定自定义域名等部署侧措施）。
+<div align="center">
 
-> **v2.2 更新（修复「回到主页被劫持」）**
->
-> 1. 根路径 `/` 恒定展示代理首页：此前访问过任意网站后，`wp_last` cookie 会把根路径
->    重定向到最近访问的站点，导致在地址栏输入代理域名永远打不开首页，只能手动删 Cookie；
-> 2. 首页新增「继续上次访问」快捷入口（读取 `wp_last` 展示最近站点，一键返回）；
-> 3. `wp_last` 职责收窄为「服务端非根裸路径兜底」（favicon 等漏网资源转发）；
-> 4. hook 端裸路径改按当前页面目标站解析，多标签下不再被其他标签页的 `wp_last` 带偏。
+**[▶ 播放演示 · 00:47][watch]**　·　[仓库内的 MP4][video]　·　[下载原片][download]　·　[查看原图](./docs/preview.png)
 
-> **v2.1 更新（针对 Google / YouTube / Wikipedia 打不开的专项修复）**
->
-> 1. Cookie 父域链：`Domain=.google.com` 域级 Cookie 全子域共享，修复同意墙 / 登录态丢失
-> 2. 转存 Cookie 改为 `SameSite=None; Secure`，iframe / 嵌入场景可收 Cookie
-> 3. Google 系上游 Cookie 预置（`CONSENT` / `SOCS`），跳过同意页跳转循环
-> 4. UA 透传 + Referer 保真（还原真实页面 URL）+ 写操作 Origin 伪装
-> 5. 修复 location hook 实际无效的问题：全局点击捕获防逃逸 + `document.URL/documentURI/baseURI`
->    伪装 + history 跨 realm iframe 补丁（YouTube 首页地址栏被改写成裸路径的根因）
-> 6. 新增 EventSource / sendBeacon hook；静态资源边缘缓存缓解 Wikipedia 限流
-> 7. 修复相对代理路径二次编码、`wp_last` 被子资源刷新等问题；v2.2 起根路径恒定展示代理首页，
->    `/__wp/home` 保留为固定入口
+</div>
 
----
+视频从首页输入网址开始，依次展示多个站点的页面效果（00:10）、页面资源与缓存（00:18），以及命令行部署（00:31）。原片为 1280 × 720，约 2.02 MiB。
 
-## 功能特性
+[watch]: https://cdn.jsdelivr.net/gh/ljy969/Cloudflare-Web-Proxy-Pro@0c3119d5c9ed397300b658a4fbea875f2c72b7d4/src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4
+[video]: ./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4
+[download]: https://raw.githubusercontent.com/ljy969/Cloudflare-Web-Proxy-Pro/0c3119d5c9ed397300b658a4fbea875f2c72b7d4/src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4
 
-**基础**
-- **完全免费**：Cloudflare Workers 免费版每天 10 万次请求
-- **全球加速**：运行在 Cloudflare 全球边缘节点，延迟低
-- **免运维**：无需 VPS，无需维护 Linux
-- **自带界面**：内置网址输入页面，打开即用
-- **开源透明**：全部代码公开，可自由审查与修改
+## 核心功能
 
-**复杂网页增强（本版新增）**
-- **根路径代理入口（v2.6，cf-proxy-ex 方式）**：`https://代理域名/https://目标站/任意路径` 直接代理，URL 可读可拼接；无前导斜杠的相对地址由浏览器天然解析到正确目标；兼容入口 `/p/编码式`、`/p/原始拼接式`、`/?url=` 全部保留（GET 302 到根路径规范形式，POST 直通）
-- **全量 URL 重写**：HTML 中 `a/img/link/script/iframe/source/video/audio/embed/object/track/form/base` 的所有资源属性、`formaction`、`iframe srcdoc`、`srcset`、内联 `style`、`<style>` 块与 CSS 文件中的 `url()` / `@import` 统一重写为代理地址（基于 HTMLRewriter 流式处理，无缓冲延迟）
-- **源码级 location 替换（v2.6）**：HTML/JS 源码中的 location 引用替换为 `__wpLocation` 替身——读返回真实目标 URL、写经代理导航，`location.href = 绝对地址` 不再逃逸
-- **JS Hook 注入**：自动注入客户端脚本，劫持 `fetch` / `XMLHttpRequest` / `window.open` / `setAttribute` / DOM 反射属性（`el.src=...`）/ `history.pushState`（含 History.prototype 与跨 realm iframe 补丁）/ `WebSocket` / `EventSource` / `navigator.sendBeacon` / `document.cookie`，SPA 动态请求全部自动走代理；全局点击捕获拦截未重写的绝对链接防逃逸
-- **MutationObserver 动态重写（v2.6）**：动态插入节点（innerHTML 等）与属性修改自动补一轮 URL 重写，动态剥离 `integrity` / `crossorigin`；script 加载失败自动去 integrity 重试一次
-- **Cookie 父域转换**：目标站 Cookie 自动转存到 Worker 域名下（host 精确 key + 父域 key 双层隔离），域级 Cookie（`Domain=.google.com`）跨子域共享，请求时还原回注；统一 `SameSite=None; Secure` 保证 iframe 场景可用
-- **Consent 预置**：访问 Google / YouTube 无 Cookie 时自动预置 `CONSENT` / `SOCS`，跳过 EU 同意页跳转循环
-- **请求头保真**：UA 透传客户端真实值、Referer 还原为真实目标页 URL、写操作 Origin 伪装为目标站、`Sec-Fetch-*` 等跨站特征头清理
-- **重定向跟随**：3xx 的 `Location` 与 `meta refresh`、`Refresh` 头全部重写，跳转永不逃逸出代理
-- **边缘缓存（v2.3/v2.4 增强）**：静态子资源按「Sec-Fetch-Dest + 扩展名」双维度识别（无扩展名大包也能命中），TTL 分层 2xx 存 4 小时；v2.4 增加显式 Cache API 层，命中返回重写完成的最终副本（零回源 RTT、零处理开销），`X-Cache: HIT/MISS` 可观测
-- **浏览器缓存（v2.3 新增）**：静态子资源下发 `max-age=600, stale-while-revalidate=604800`，翻页/回退直接用本地缓存，过期后先返旧资源后台更新；页面与 API 不缓存，不影响登录态
-- **压缩自适应（v2.4 新增）**：非重写类静态子资源回源请求 gzip，压缩体连头带体直通（回源带宽省 60-80%）；HTML/CSS 按需解压重写；魔数探测自适应生产/本地差异
-- **WebSocket 转发**：`ws://` / `wss://` 经代理建立双向隧道
-- **裸路径兜底**：页面漏网的根相对资源依据最近访问的目标站自动转发；`wp_last` 仅由页面导航刷新，不会被子资源污染；根路径 `/` 恒定展示代理首页（v2.2 修复，不再被 `wp_last` 劫持），`/__wp/home` 保留为固定入口，首页提供「继续上次访问」快捷链接
-- **URL 视图伪装**：`document.URL` / `documentURI` / `baseURI` 伪装为目标 URL；location 读写经 `__wpLocation` 替身代理（v2.6）
-- **安全头清理**：删除 `CSP`（含 meta 形式）、`X-Frame-Options`、`integrity`、`crossorigin`、`alt-svc`，杜绝资源被浏览器侧拦截
-
-**防滥用体系（v2.5 新增，参考 cf-proxy-ex）**
-- **可选访问密码**：`wrangler.toml` 的 `[vars] PASSWORD` 或 Dashboard Secret 配置，留空关闭；密码页中文 UI，浏览器端 SHA-256 摘要后写 cookie（明文密码不落 cookie），7 天免验证
-- **分级拒绝**：无凭证导航 → 密码页；无凭证子资源/XHR → 403 JSON（防风暴）；凭证有效一律放行
-- **爬虫拦截**：Bytespider/PetalBot/semrush 等已知恶意爬虫 UA 无凭证直接 403（密码关闭时也生效）
-- **robots.txt**：恒返回 `User-Agent: * / Disallow: /`，防搜索引擎收录后被扫描滥用
-- **URL 规范化**：大写 host/缺末尾斜杠/默认端口统一 302 到规范编码形式，规避 Cloudflare URL Normalization 无限重定向
-
-## 性能优化与防滥用说明（v2.3-v2.5）
-
-代理速度 = 客户端→Worker RTT + Worker→目标站 RTT + 传输量。代码侧（v2.3/v2.4 已做）：
-
-| 层 | 措施 | 效果 |
-| --- | --- | --- |
-| 浏览器 | 静态资源 `max-age=600 + SWR 7 天` | 翻页/回退不再重新拉取 JS/CSS/图片（重复访问提速最大头） |
-| 浏览器 | hook.js 长缓存 + `?v=` 版本化 | 每页省一次再验证往返 |
-| Worker（Cache API） | 显式缓存重写完成的静态子资源（v2.4） | 命中零回源 RTT、零处理开销；实测模拟 150ms 源站延迟的热访问 153.8ms → 2.4ms（约 64 倍），整页 205-295ms → 50-53ms（约 4-5 倍） |
-| Cloudflare 边缘 | `cacheEverything + cacheTtlByStatus`（按 Sec-Fetch-Dest 识别） | 同节点所有用户共享静态资源，目标站限流时也能秒开（workers.dev 上生效的层） |
-| 回源传输 | gzip 压缩直通（v2.4） | 跨洋回源带宽省 60-80%，并省 Worker 侧解压 CPU |
-| Worker 调度 | Smart Placement（免费，wrangler.toml 已启用） | 回源占比高时自动靠近源站部署 |
-| 配额保护（v2.5） | 访问密码 + 爬虫拦截 + robots.txt | 防爬虫/扫描器轰炸耗尽免费配额触发限速——「越用越慢」的现实根因之一 |
-
-### 部署侧提速指南（重要，参考 edgetunnel 社区做法）
-
-代码优化解决的是「Worker↔目标站」一段；「你↔Worker」一段由部署决定：
-
-1. **绑定自定义域名（首选，收益最大）**
-   - `*.workers.dev` 在国内部分网络环境下 DNS 污染/绕路严重，TLS 握手慢甚至打不开 —— 这是
-     「用代理上网慢」的第一大根因；
-   - 操作：把一个自有域名接入 Cloudflare（免费套餐即可），在 Worker 的「设置 → 触发器 →
-     自定义域」添加子域名（如 `proxy.example.com`）；或取消 `wrangler.toml` 中 `routes` 的注释后重新部署；
-   - 绑定自定义域名后 v2.4 的显式 Cache API 层在生产环境才真正生效（workers.dev 上是 no-op）。
-2. **优选 IP（edgetunnel 社区的常用手段）**
-   - 原理：Cloudflare Anycast 覆盖数千个边缘 IP，不同运营商到不同 IP 的延迟差异巨大；
-   - 操作：用 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest) 测出本地最快的
-     CF IP，在本地 hosts 文件把 `proxy.example.com` 指到该 IP（域名仍需已接入 CF）；
-   - 或将自定义域名 CNAME 到社区维护的优选域名（如 `bestcf.top` 一类，时效性自担），由 DNS
-     返回经筛选的快速 CF IP。
-3. **目标站本身慢/限流**：换 Worker 出口 IP（重新部署）或稍后重试；Wikipedia 等站点对数据中心
-   IP 限流时，边缘缓存层可显著降低重复请求。
-4. **视频等大流量媒体**：Workers 免费版有 CPU 时间限额，高清视频可能卡顿，属平台限制。
-5. **调整缓存 TTL**：改 `src/index.js` 中 `BROWSER_CACHE_CC`、`EDGE_TTL` 与 `subCachePlan` 内的
-   `cacheTtlByStatus` 即可；静态资源缓存 10 分钟意味着站点发新版 JS 后最多 10 分钟内可能旧新混用。
+| 功能 | 使用体验 |
+| :--- | :--- |
+| **边缘部署** | 运行在 Cloudflare Workers 上，无需配置服务器或维护操作系统。 |
+| **内置首页** | 输入网址、选择快捷入口，或从首页继续上一次访问。 |
+| **页面适配** | 用 HTMLRewriter 处理链接、图片、样式和表单地址，兼顾动态加载的内容。 |
+| **实时连接** | 支持 WebSocket 与 EventSource，适用于依赖实时更新的网页。 |
+| **分层缓存** | 浏览器、Worker 和 Cloudflare 边缘共同缓存静态资源，减少重复加载。 |
+| **访问保护** | 可设置访问密码，限制未授权请求，减少个人配额被占用的风险。 |
 
 ## 快速开始
 
-### 前置要求
+准备一个 [Cloudflare 账号](https://dash.cloudflare.com/)。以下两种部署方式任选其一。免费计划有[请求量和 CPU 时间限制](https://developers.cloudflare.com/workers/platform/limits/)。
 
-- 一个 [Cloudflare](https://www.cloudflare.com/) 账号（免费）
-- [Node.js](https://nodejs.org/) 18+（仅使用命令行部署时需要）
+> **先保护访问入口。** 默认配置的 `PASSWORD` 为空，不会要求访问密码。请在可信环境中部署，设置独立的访问密码后再分享地址。不要把密码写入仓库。
 
-### 方式一：通过 Cloudflare 控制台部署（推荐新手）
+### 方式一 · 控制台部署
 
-1. 登录 Cloudflare 控制台，进入 **Workers & Pages** → **创建** → **创建 Worker**。
-2. 点击 **编辑代码**，清空默认内容。
-3. 将本仓库 `src/index.js` 的全部内容粘贴进去。
-4. 点击 **保存并部署**。
+1. 在 Cloudflare 控制台打开 **Workers & Pages**，创建一个 Worker。
+2. 编辑代码，将默认示例替换为本仓库 [src/index.js](https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/blob/main/src/index.js) 的完整内容。
+3. 保存并部署，在 **设置 → 变量和机密** 中添加名为 `PASSWORD` 的 **Secret**，保存并使配置生效。
+4. 用新的浏览器窗口打开 Worker 地址，确认先显示密码页，再进入首页。
 
-### 方式二：通过 Wrangler 命令行部署（推荐开发者）
+### 方式二 · Wrangler 命令行
+
+使用仍受支持的 [Node.js LTS](https://nodejs.org/) 和 Git 获取项目：
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/你的用户名/cloudflare-web-proxy-pro.git
-cd cloudflare-web-proxy-pro
-
-# 2. 安装依赖
+git clone https://github.com/ljy969/Cloudflare-Web-Proxy-Pro.git
+cd Cloudflare-Web-Proxy-Pro
 npm install
-
-# 3. 登录 Cloudflare 账号（会打开浏览器授权）
 npx wrangler login
+```
 
-# 4. 部署到 Cloudflare
+使用 Secret 前，先从本地 [wrangler.toml](https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/blob/main/wrangler.toml) 的 `[vars]` 中移除同名的空 `PASSWORD` 声明，避免重复绑定。随后部署，并按提示输入密码：
+
+```bash
 npm run deploy
+npx wrangler secret put PASSWORD
 ```
 
-部署成功后，终端会输出你的 Worker 地址，例如：
-```
-https://cloudflare-web-proxy-pro.你的子域.workers.dev
-```
+终端会输出 Worker 地址。请验证密码已生效。详细配置见 [Cloudflare Secrets 文档](https://developers.cloudflare.com/workers/configuration/secrets/)。
 
-### 开启访问密码（v2.5，强烈建议）
+<details>
+<summary><strong>本地预览与检查</strong></summary>
 
-无密码的公开代理会被爬虫/扫描器轰炸：免费版每日 10 万请求配额被耗尽后触发
-Cloudflare 限速，代理会「越用越慢」（参考 cf-proxy-ex 的限速说明）。开启方法二选一：
+安装依赖后，在项目目录执行 `npm run dev`，打开终端显示的本地地址，通常是 `http://localhost:8787`。依次检查首页是否能打开、示例页是否加载、返回首页后能否继续访问。
 
-```toml
-# 方法一：wrangler.toml [vars]（随代码部署）
-[vars]
-PASSWORD = "你的密码"
-```
+当前仓库没有随附历史文档中提到的 `test/` 目录，因此这里不把依赖它的脚本列为必需步骤。
+
+</details>
+
+## 使用指南
+
+### 从首页访问
+
+打开自己的 Worker 地址，输入 `example.com`，点击 **立即访问**。回到根路径 `/` 会显示首页；如果已有访问记录，可以选择 **继续上次访问**。
+
+### 直接打开链接
+
+在目标网址前加上自己的 Worker 地址。以下是使用保留示例域名的格式说明：
 
 ```text
-方法二（更安全，改密码无需重新部署）：Dashboard → Workers → 你的 Worker →
-设置 → 变量和机密 → 添加 PASSWORD（类型选「机密」）。注意 Dashboard 上的值会
-覆盖 wrangler.toml。
+https://proxy.example.org/https://example.com/
 ```
 
-开启后首次访问会看到密码页，输入正确密码后 7 天内免重复验证；密码 cookie 仅存
-SHA-256 摘要。本地开发时临时验证：`npx wrangler dev --var PASSWORD:demo123`。
+| 入口 | 说明 |
+| :--- | :--- |
+| `/` 或 `/__wp/home` | 打开代理首页。 |
+| `/https://example.com/` | v2.6 推荐的完整网址格式。 |
+| `/example.com/` | 省略协议时默认使用 HTTPS。 |
+| `/p/…`、`/?url=…` | 兼容旧版书签；建议新链接使用完整网址。 |
 
-### 本地开发调试
+<details>
+<summary><strong>绑定自定义域名</strong></summary>
 
-```bash
-npm run dev
-# 默认在 http://localhost:8787 运行
-```
+将域名的 DNS 托管至 Cloudflare，在 Worker 的 **设置 → 域和路由** 中添加自定义域名。等待证书生效后，通过 HTTPS 打开新地址，再次检查访问保护。参见 [Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)。
 
-## 使用方法
+</details>
 
-**方法 1：通过首页搜索框 / 快捷入口**
+## 性能优化
 
-打开你的 Worker 地址，在输入框中填写网址（如 `wikipedia.org`），点击 **立即访问**；或直接点击首页的 Wikipedia / GitHub / Google / DuckDuckGo 快捷入口。
+首次打开页面的耗时取决于用户到 Worker、Worker 到源站的网络延迟，以及页面资源的体积。重复访问时，静态资源可以利用下列机制减少等待。
 
-**方法 2：在任意网址前面加上代理域名（v2.6 主入口，cf-proxy-ex 用法）**
+| 层级 | 策略 |
+| :--- | :--- |
+| 浏览器 | 静态资源默认缓存 10 分钟；过期后允许在后台更新。 |
+| Worker | Cache API 复用已处理的静态资源。可通过 `X-Cache: HIT` 或 `MISS` 查看命中情况。 |
+| Cloudflare 边缘 | 按资源类型和响应状态设置缓存时间。页面与 API 不沿用静态资源的缓存策略。 |
+| 传输与调度 | 适用时直接传输 gzip 压缩内容；项目配置已启用 Smart Placement。 |
 
-```
-https://你的worker地址/https://www.wikipedia.org
-https://你的worker地址/https://github.com/ljy969/Cloudflare-Web-Proxy-Pro
-https://你的worker地址/wikipedia.org        （无协议形式自动补 https）
-```
+<details>
+<summary><strong>怎么看视频里的「64×」？</strong></summary>
 
-**方法 3：兼容入口（v2.0-v2.5 旧链接继续可用）**
+这是 v2.4 在模拟源站往返延迟 150 ms 时记录的**单个静态资源缓存命中**结果，不是整站加速倍数。
 
-```
-https://你的worker地址/p/https://www.wikipedia.org       （自动 302 到根路径规范形式）
-https://你的worker地址/p/https%3A%2F%2Fwww.wikipedia.org （同上）
-https://你的worker地址/?url=www.wikipedia.org            （同上）
-```
+| 原项目测试场景 | 未命中 | 命中 |
+| :--- | ---: | ---: |
+| 单个静态资源 | 153.8 ms | 2.4 ms |
+| 页面及 5 个资源 | 205–295 ms | 50–53 ms |
 
-## 本地测试（新增）
+实际结果会随区域、网络、缓存状态与源站响应变化。
 
-本项目自带一套可复现的自动化测试：
+</details>
 
-```bash
-# 终端 1：启动本地复杂测试站（含 CSS/JS/图片/iframe/重定向/Cookie/WebSocket 场景）
-python3 test/test_site.py          # http://127.0.0.1:8901
+## 兼容性说明
 
-# 终端 2：启动本地 Worker
-npm run dev                        # http://localhost:8787
+以下是原项目 v2.1 的观察记录，并非当前可用性保证。站点更新、浏览器策略和服务商限制都可能改变结果。
 
-# 终端 2：运行 107 项断言测试（HTML/CSS/JS 重写、location 替换、Cookie、重定向、兜底、缓存头、边缘缓存 HIT、gzip 压缩自适应、WebSocket、根路径入口、robots/爬虫拦截/URL 规范化…）
-python3 test/test_proxy.py
+| 站点或场景 | 当时的表现 |
+| :--- | :--- |
+| Wikipedia | 文章、图片和跨语言链接基本可用；可能遇到限流。 |
+| GitHub | 仓库和 Issue 页面可以正常浏览。 |
+| Google | 首页可显示，搜索结果可能要求额外验证。 |
+| YouTube | 首页基本可用，视频播放受地区及服务策略影响。 |
 
-# Cookie 父域链 / consent 预置 / Referer 保真 / location 替换 / 根路径路由等纯逻辑单元测试（无需 Worker 环境）
-node test/unit.test.mjs            # 113 项（含 v2.2-v2.6 回归用例）
+对动态模块、Web Worker、第三方脚本和大型页面的处理并不完整。部分资源可能直接连接原站，或导致页面显示异常。遇到访问限制，请遵守目标网站的规则。
 
-# v2.5 访问密码集成测试（自带启动 wrangler dev --var PASSWORD:demo123，无需手动前置）
-python3 test/test_auth.py          # 10 项：密码页 / 403 分级拒绝 / 摘要放行 / robots
-```
+## 安全与限制
 
-测试内容覆盖：HTML 属性重写（含 `formaction` / `iframe srcdoc`）、`integrity`/`crossorigin`/CSP 删除、
-`<base>` 重写、srcset、CSS `url()`/`@import`、HTML/JS 源码级 location 替换（含字符串字面量/对象属性误伤防护）、
-API 透传、二进制透传、302/绝对 302/`meta refresh` 重写、
-Set-Cookie 域转换（父域归属 + `SameSite=None; Secure`）与还原回注（父域链 + 同名去重）、UA 透传、
-Referer 保真、POST Origin 伪装、Sec-Fetch 清理、GET 表单 query 合并、POST 透传、
-`wp_last` 非根裸路径兜底、根路径恒定首页（v2.2 回归）、首页「继续上次访问」入口、`/__wp/home` 固定入口、WebSocket 101 握手、
-根路径主入口/兼容入口 302/无协议形式/单斜杠塌缩展开、JS 重写副本进边缘缓存等。
+> **不要通过代理登录银行、支付、邮箱等敏感账号。** 代理服务能够读取经过它的请求和响应内容。访问密码只限制谁能使用该服务，不会让代理本身看不到数据。
 
-## 站点兼容性说明（v2.1 实测）
+- 只使用自己管理或明确受信任的实例。不要把它当作匿名工具、VPN 或浏览器沙箱。
+- 全程使用 HTTPS，不要公开分享实例地址或复用其他账号的密码。更换密码后请重新验证访问保护。
+- Workers 免费计划当前每天有 100,000 次请求额度。一个页面可能产生多次请求，高清视频和复杂站点也可能触及平台限制。
+- 仅用于学习、开发调试和经授权的合法用途。使用者须遵守当地法律、[Cloudflare 服务条款](https://www.cloudflare.com/terms/)及目标站点规则，并自行承担使用责任。
 
-| 站点 | 状态 | 说明 |
-| --- | --- | --- |
-| Wikipedia | ✅ 基本可用 | 文章/图片/跨语言链接均为跨域资源，已全部代理重写；数据中心 IP 可能被 Wikimedia 限流（HTTP 403/429），换 Worker 出口 IP 或自绑域名可缓解，边缘缓存也能降低重复请求 |
-| Google 首页 | ✅ 可用 | 完整渲染（Logo/搜索框/按钮/页脚），搜索框 GET 表单经代理提交 |
-| Google 搜索 | ⚠️ 受限 | 搜索结果页对数据中心 IP 出现验证码（`/sorry`），这是 Google 对 Cloudflare Worker 出口 IP 的风控，代码层无法绕过；登录账号后风控会放宽 |
-| YouTube 首页 | ✅ 基本可用 | 框架/导航/搜索/图标完整渲染；未登录匿名用户信息流为空属 YouTube 正常行为 |
-| YouTube 视频页 | ⚠️ 受限 | 部分出口 IP 会被引导到 Google 验证码；播放依赖 googlevideo 流媒体令牌，与出口 IP 绑定，成功率因区域而异 |
-| GitHub | ✅ 完全可用 | React SPA 渲染、仓库页、Issue 页均正常 |
+## 更新日志
 
-通用限制（无法从代码层绕过）：Google 系对数据中心 IP 的验证码、站点自身的登录风控——`window.location.href = '绝对地址'` 型跳转已由 v2.6 的源码级 location 替换解决，极少数跨 realm 取原生 location 的写法（如 `win.location`）仍可能逃逸，代理会尽力兜底（点击捕获、裸路径回退）但无法保证 100% 拦截。
+**v2.6** · 以根路径加完整网址作为主要入口，保留旧链接兼容性，改进页面跳转、动态内容和脚本加载的处理。
 
-## 绑定自定义域名（推荐）
+<details>
+<summary><strong>查看 v2.1 – v2.5 的主要变化</strong></summary>
 
-`*.workers.dev` 域名在部分地区可能无法直接访问，建议绑定自己的域名：
+| 版本 | 变化 |
+| :--- | :--- |
+| v2.5 | 加入可选的访问密码、请求分级处理与 URL 规范化。 |
+| v2.4 | 增加 Cache API、缓存命中标记和 gzip 直传。 |
+| v2.3 | 优化浏览器缓存、静态资源识别及 Worker 调度。 |
+| v2.2 | 修复根路径无法返回首页的问题，新增「继续上次访问」。 |
+| v2.1 | 改进多域名页面、实时连接及常用站点的兼容性。 |
 
-1. 将域名的 DNS 托管到 Cloudflare。
-2. 进入 Worker 详情页 → **设置** → **域和路由** → **添加自定义域**。
-3. 输入你的子域名（如 `proxy.yourdomain.com`）并保存。
-
-也可以在 `wrangler.toml` 中配置 `routes`，然后执行 `npm run deploy`。
-
-## 已知限制
-
-- 本质仍是**无浏览器沙箱的边缘代理**：`import()` 动态导入、Web Worker 内发起的请求、站点内嵌的第三方统计脚本直连等场景无法完全覆盖。
-- **location 替换覆盖范围**：源码级替换覆盖 HTML（≤2MB）内联脚本与 JS 文件（≤4MB）中的常见引用（`window.location` / `document.location` / `location.href` / `location.replace(` / `location.assign(` / `location=`）；超过体积上限的页面/脚本保持流式透传（运行时 hook 仍能拦截其发起的请求）；跨 realm 取原生 location 的写法（`win.location`、`top.location`）不在替换范围内。
-- 对强反爬站点（Google 搜索验证码、部分数据中心 IP 限流）、强登录态校验站点（金融、邮箱类）仍可能失败。
-- 不改变 Cloudflare 免费版的 CPU/请求数限制；超大文件（>2MB 的 HTML、>4MB 的 CSS/JS）自动降级为流式透传。
-
-## 安全提示
-
-- **请勿**通过本项目登录银行、支付、邮箱等涉及敏感信息的账号。
-- 代理服务器可以看到经过它的明文请求内容，请只在可信环境中使用。
-- 如需自用，建议绑定自定义域名并避免公开分享地址，以减少被滥用的风险。
-- **公开部署务必开启访问密码**（见上文「开启访问密码」）：既防爬虫轰炸限速，也避免
-  陌生人利用你的 Worker 访问违规内容导致账号被 Cloudflare 风控。
-- 访问密码的 cookie 存的是 SHA-256 摘要而非明文密码，但传输层仍依赖 HTTPS
-  （workers.dev 与自定义域名默认启用），请勿在与密码相同的其他站点复用密码。
-
-## 免责声明
-
-本项目仅供**学习、研究和个人合法使用**（如网络技术学习、开发调试、API 中转等）。
-使用者应遵守所在地区的法律法规以及 Cloudflare 的服务条款。
-因使用本项目产生的任何后果，由使用者自行承担，作者不承担任何责任。
-
-## 与同类项目的差异（v2.6）
-
-| 能力 | 原版 ljy969 | cf-proxy-ex | 本项目 v2.6 |
-| --- | --- | --- | --- |
-| URL 入口 | `/?url=` | `/https://...` | **根路径 `/https://...` 主入口（同 cf-proxy-ex）** + `/p/`、`/?url=` 兼容入口 |
-| HTML 重写 | HTMLRewriter | 客户端 DOMParser 全文重写（服务端零重写，首屏闪变、SPA 兼容弱） | HTMLRewriter 流式 + 源码级 location 替换（≤2MB 缓冲，大页面仍流式） |
-| location 逃逸 | 无法拦截 | `__location__yproxy__` 替身 | `__wpLocation` 替身（带标识符边界断言，字符串/对象属性不误伤） |
-| 动态 DOM | 无 | MutationObserver + script 重试 | 同款（MutationObserver 重写 + integrity 剥离 + script 失败重试） |
-| 访问密码 | 无 | 有（明文 cookie） | 有（SHA-256 摘要 cookie + 分级拒绝） |
-| 爬虫拦截 / robots | 无 | 有 | 有（403 快速拒绝） |
-| 静态资源缓存 | 无 | 无 | 浏览器 SWR + 显式 Cache API + cf 边缘三层 |
-| Cookie 跨站 | 全局共享 | host 级 | 父域链（Google/YouTube 登录态可保持） |
-| URL 规范化 | 无 | 有（#63） | 有（幂等 302，GET/HEAD only，兼容入口统一归一） |
-| 性能专项 | 无 | 客户端承担重写省 CPU | 缓存/压缩直通/Smart Placement，实测整页 50-65ms |
+</details>
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目采用 [MIT License](./LICENSE) 开源。Copyright © 2026 MOX。
+
+[GitHub 仓库](https://github.com/ljy969/Cloudflare-Web-Proxy-Pro) · [反馈问题](https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/issues) · [返回顶部](#cloudflare-web-proxy-pro)
 
 ---
 
-<a name="english"></a>
 ## English Summary
 
-**Cloudflare Web Proxy Pro** (v2.6) is a free, serverless web proxy built on Cloudflare Workers, enhanced for complex web pages, adopting the cf-proxy-ex proxying approach (root-path raw URLs `/https://target/...`, source-level `__wpLocation` location stub, MutationObserver dynamic rewriting, script-error retry) while keeping the streaming HTMLRewriter, three-layer caching and parent-domain cookies that go beyond it.
+**Cloudflare Web Proxy Pro** is a serverless web proxy built on Cloudflare Workers. Its browser-based home page accepts a URL and opens the requested site. The project includes HTML and CSS link handling, WebSocket support, layered static asset caching and optional password protection.
 
-- Full URL rewriting for HTML attributes (incl. `formaction`, `iframe srcdoc`), `srcset`, inline styles and CSS (`url()` / `@import`) via HTMLRewriter
-- Client-side JS hooks for `fetch` / `XHR` / `window.open` / `setAttribute` / reflected DOM props / `WebSocket` / `EventSource` / `sendBeacon` / `history.pushState` (instance + prototype + cross-realm iframe patching) / `document.cookie`, plus a global click-capture to stop navigation escapes
-- Parent-domain cookie conversion (`Domain=.google.com` cookies shared across subdomains) with `SameSite=None; Secure`
-- Google consent cookie seeding (`CONSENT` / `SOCS`) to skip the EU consent wall
-- UA passthrough, real-page Referer restoration, Origin spoofing for mutating requests, `Sec-Fetch-*` stripping
-- Edge caching for static subresources, detected by both `Sec-Fetch-Dest` and file extension (extension-less bundles like Wikipedia's `load.php` are cached too), with tiered TTLs
-- Explicit Cache API layer (v2.4): fully-rewritten static responses are cached and served with zero origin RTT and zero processing on hit (`X-Cache: HIT/MISS`); adaptive gzip passthrough (v2.4) keeps compressed origin bodies intact for non-rewritten assets, cutting origin bandwidth by 60-80%
-- Browser-side caching (`max-age=600, stale-while-revalidate=604800`) for static assets so repeat navigations skip the proxy entirely; pages and APIs stay uncached
-- Long-cached, versioned hook script and Smart Placement enabled in `wrangler.toml`
-- Root-path entry (v2.6, cf-proxy-ex style): `https://proxy.domain/https://target/any/path` served directly; legacy entries `/p/<encoded>`, `/p/<raw>` and `/?url=` all still work (GET 302 to the canonical root-path form, POST proxied without redirect)
-- Bare-path fallback via the `wp_last` cookie (navigation-only updates, non-root paths only); the root `/` always serves the proxy home (v2.2 fix) with a "resume last visit" shortcut, and `/__wp/home` remains a fixed entry
-- `document.URL` / `documentURI` / `baseURI` spoofed to the target URL
-- Anti-abuse suite (v2.5, inspired by cf-proxy-ex): optional access password (`PASSWORD` env var, SHA-256 digest cookie, tiered rejection — password page for navigations, 403 JSON for subresources), known malicious-crawler UA blocking (403), `robots.txt` always `Disallow all`, and canonical-URL normalization redirects fixing infinite-redirect loops caused by Cloudflare URL Normalization (cf-proxy-ex #63)
+[Watch the 47-second demo][watch] · [Local MP4][video] · [Screenshot](./docs/preview.png) · [Quick start](#快速开始) · [MIT license](./LICENSE)
 
-```bash
-npm install
-npx wrangler login
-npm run deploy
-```
-
-> Use responsibly and do not use this proxy for sensitive accounts. Google may still show captchas for datacenter IPs — that is beyond what code can fix.
+Deploy from the Workers dashboard or use Wrangler. Set `PASSWORD` as a Worker secret before sharing your instance. Use only trusted infrastructure for authorized browsing. The proxy can read traffic; never use it for sensitive accounts. Some dynamic sites and media streams may not work.

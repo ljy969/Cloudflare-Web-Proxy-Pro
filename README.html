@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloudflare Web Proxy Pro · README</title>
+<style>
+:root{color-scheme:light dark;--page:#fff;--text:#202631;--muted:#566172;--line:#e4e7ec;--soft:#f6f8fa;--accent:#b5450a;--tint:#fff5eb}
+@media(prefers-color-scheme:dark){:root{--page:#16181c;--text:#f0f2f4;--muted:#bbc3ce;--line:#333a44;--soft:#20252c;--accent:#ffab6f;--tint:#31241b}}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--text);font:16px/1.85 system-ui,'PingFang SC','Microsoft YaHei',sans-serif}main{max-width:990px;margin:auto;padding:48px 5% 96px;padding-inline:min(5%,36px)}
+h1,h2,h3{line-height:1.4;scroll-margin-top:22px}h1{margin:0;font-size:clamp(28px,5vw,40px);letter-spacing:-.04em}h2{margin:44px 0 18px;border-bottom:1px solid var(--line);padding-bottom:10px;font-size:24px}h3{margin:30px 0 8px;font-size:18px}p{margin:12px 0}a{color:var(--accent);text-underline-offset:4px;text-decoration:none}a:hover,a:focus{text-decoration:underline}
+.tags span{display:inline-block;font-size:13px;color:var(--muted);border-radius:7px;padding:3px 9px;background:var(--soft);margin:3px}
+.media{display:grid;grid-template-columns:1fr 1fr;gap:14px}.media>*{display:block;aspect-ratio:16/9;min-width:0;width:100%;border-radius:12px;overflow:hidden;background:#eff1f5}.media video{background:#10151b}.media img{width:100%;height:100%;object-fit:cover}
+blockquote{margin:20px 0;background:var(--tint);border-left:3px solid #fb802d;padding:5px 18px}code{padding:2px 5px;background:var(--soft);border-radius:5px;font:90%/1.7 ui-monospace,monospace;overflow-wrap:anywhere}pre{background:#171e28;color:#f7f9fb;border-radius:12px;padding:18px;overflow:auto}pre code{padding:0;background:transparent}details{margin:18px 0;border:1px solid var(--line);border-radius:10px;padding:12px 18px}summary{cursor:pointer}.table{overflow:auto;margin:15px 0}table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:10px 14px;border:1px solid var(--line)}th{background:var(--soft)}td:first-child{min-width:7em}hr{display:none}
+@media(max-width:680px){.media{grid-template-columns:1fr}body{font-size:15px}th,td{padding:8px}main{padding-top:32px}}
+</style></head><body><main><div align="center">
+
+<h1 id="cloudflare-web-proxy-pro">Cloudflare Web Proxy Pro</h1>
+<p>基于 <strong>Cloudflare Workers</strong> 的无服务器 Web 代理。在浏览器里输入网址即可访问页面，无需自建 VPS。</p>
+<p class="tags"><span>Cloudflare Workers</span><span>Serverless</span><span>v2.6</span><span>MIT License</span></p>
+<p><a href="#%E9%A1%B9%E7%9B%AE%E6%BC%94%E7%A4%BA">项目演示</a>　·　<a href="#%E6%A0%B8%E5%BF%83%E5%8A%9F%E8%83%BD">核心功能</a>　·　<a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B">快速开始</a>　·　<a href="#%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97">使用指南</a>　·　<a href="#%E5%AE%89%E5%85%A8%E4%B8%8E%E9%99%90%E5%88%B6">安全与限制</a>　·　<a href="#english-summary">English</a></p>
+</div>
+
+<h2 id="项目演示">项目演示</h2>
+<div class="media">
+    <video src="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4" aria-label="47 秒项目演示" poster="./docs/demo.gif" preload="metadata" controls playsinline>请使用下方链接打开本地视频。</video>
+    <a href="./docs/preview.png"><img src="./docs/preview.png" alt="Web Proxy 首页截图，点击查看原始尺寸"></a>
+  </div>
+<div align="center">
+
+<p><strong><a href="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4">▶ 播放演示 · 00:47</a></strong>　·　<a href="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4">本地 MP4</a>　·　<a href="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4" download>下载原片</a>　·　<a href="./docs/preview.png">查看原图</a></p>
+</div>
+
+<p>视频从首页输入网址开始，依次展示多个站点的页面效果（00:10）、页面资源与缓存（00:18），以及命令行部署（00:31）。原片为 1280 × 720，约 2.02 MiB。</p>
+<h2 id="核心功能">核心功能</h2>
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">功能</th>
+<th align="left">使用体验</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left"><strong>边缘部署</strong></td>
+<td align="left">运行在 Cloudflare Workers 上，无需配置服务器或维护操作系统。</td>
+</tr>
+<tr>
+<td align="left"><strong>内置首页</strong></td>
+<td align="left">输入网址、选择快捷入口，或从首页继续上一次访问。</td>
+</tr>
+<tr>
+<td align="left"><strong>页面适配</strong></td>
+<td align="left">用 HTMLRewriter 处理链接、图片、样式和表单地址，兼顾动态加载的内容。</td>
+</tr>
+<tr>
+<td align="left"><strong>实时连接</strong></td>
+<td align="left">支持 WebSocket 与 EventSource，适用于依赖实时更新的网页。</td>
+</tr>
+<tr>
+<td align="left"><strong>分层缓存</strong></td>
+<td align="left">浏览器、Worker 和 Cloudflare 边缘共同缓存静态资源，减少重复加载。</td>
+</tr>
+<tr>
+<td align="left"><strong>访问保护</strong></td>
+<td align="left">可设置访问密码，限制未授权请求，减少个人配额被占用的风险。</td>
+</tr>
+</tbody></table></div>
+<h2 id="快速开始">快速开始</h2>
+<p>准备一个 <a href="https://dash.cloudflare.com/">Cloudflare 账号</a>。以下两种部署方式任选其一。免费计划有<a href="https://developers.cloudflare.com/workers/platform/limits/">请求量和 CPU 时间限制</a>。</p>
+<blockquote>
+<p><strong>先保护访问入口。</strong> 默认配置的 <code>PASSWORD</code> 为空，不会要求访问密码。请在可信环境中部署，设置独立的访问密码后再分享地址。不要把密码写入仓库。</p>
+</blockquote>
+<h3>方式一 · 控制台部署</h3>
+<ol>
+<li>在 Cloudflare 控制台打开 <strong>Workers &amp; Pages</strong>，创建一个 Worker。</li>
+<li>编辑代码，将默认示例替换为本仓库 <a href="https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/blob/main/src/index.js">src/index.js</a> 的完整内容。</li>
+<li>保存并部署，在 <strong>设置 → 变量和机密</strong> 中添加名为 <code>PASSWORD</code> 的 <strong>Secret</strong>，保存并使配置生效。</li>
+<li>用新的浏览器窗口打开 Worker 地址，确认先显示密码页，再进入首页。</li>
+</ol>
+<h3>方式二 · Wrangler 命令行</h3>
+<p>使用仍受支持的 <a href="https://nodejs.org/">Node.js LTS</a> 和 Git 获取项目：</p>
+<pre><code class="language-bash">git clone https://github.com/ljy969/Cloudflare-Web-Proxy-Pro.git
+cd Cloudflare-Web-Proxy-Pro
+npm install
+npx wrangler login
+</code></pre>
+<p>使用 Secret 前，先从本地 <a href="https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/blob/main/wrangler.toml">wrangler.toml</a> 的 <code>[vars]</code> 中移除同名的空 <code>PASSWORD</code> 声明，避免重复绑定。随后部署，并按提示输入密码：</p>
+<pre><code class="language-bash">npm run deploy
+npx wrangler secret put PASSWORD
+</code></pre>
+<p>终端会输出 Worker 地址。请验证密码已生效。详细配置见 <a href="https://developers.cloudflare.com/workers/configuration/secrets/">Cloudflare Secrets 文档</a>。</p>
+<details>
+<summary><strong>本地预览与检查</strong></summary>
+
+<p>安装依赖后，在项目目录执行 <code>npm run dev</code>，打开终端显示的本地地址，通常是 <code>http://localhost:8787</code>。依次检查首页是否能打开、示例页是否加载、返回首页后能否继续访问。</p>
+<p>当前仓库没有随附历史文档中提到的 <code>test/</code> 目录，因此这里不把依赖它的脚本列为必需步骤。</p>
+</details>
+
+<h2 id="使用指南">使用指南</h2>
+<h3>从首页访问</h3>
+<p>打开自己的 Worker 地址，输入 <code>example.com</code>，点击 <strong>立即访问</strong>。回到根路径 <code>/</code> 会显示首页；如果已有访问记录，可以选择 <strong>继续上次访问</strong>。</p>
+<h3>直接打开链接</h3>
+<p>在目标网址前加上自己的 Worker 地址。以下是使用保留示例域名的格式说明：</p>
+<pre><code class="language-text">https://proxy.example.org/https://example.com/
+</code></pre>
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">入口</th>
+<th align="left">说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left"><code>/</code> 或 <code>/__wp/home</code></td>
+<td align="left">打开代理首页。</td>
+</tr>
+<tr>
+<td align="left"><code>/https://example.com/</code></td>
+<td align="left">v2.6 推荐的完整网址格式。</td>
+</tr>
+<tr>
+<td align="left"><code>/example.com/</code></td>
+<td align="left">省略协议时默认使用 HTTPS。</td>
+</tr>
+<tr>
+<td align="left"><code>/p/…</code>、<code>/?url=…</code></td>
+<td align="left">兼容旧版书签；建议新链接使用完整网址。</td>
+</tr>
+</tbody></table></div>
+<details>
+<summary><strong>绑定自定义域名</strong></summary>
+
+<p>将域名的 DNS 托管至 Cloudflare，在 Worker 的 <strong>设置 → 域和路由</strong> 中添加自定义域名。等待证书生效后，通过 HTTPS 打开新地址，再次检查访问保护。参见 <a href="https://developers.cloudflare.com/workers/configuration/routing/custom-domains/">Custom Domains</a>。</p>
+</details>
+
+<h2 id="性能优化">性能优化</h2>
+<p>首次打开页面的耗时取决于用户到 Worker、Worker 到源站的网络延迟，以及页面资源的体积。重复访问时，静态资源可以利用下列机制减少等待。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">层级</th>
+<th align="left">策略</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">浏览器</td>
+<td align="left">静态资源默认缓存 10 分钟；过期后允许在后台更新。</td>
+</tr>
+<tr>
+<td align="left">Worker</td>
+<td align="left">Cache API 复用已处理的静态资源。可通过 <code>X-Cache: HIT</code> 或 <code>MISS</code> 查看命中情况。</td>
+</tr>
+<tr>
+<td align="left">Cloudflare 边缘</td>
+<td align="left">按资源类型和响应状态设置缓存时间。页面与 API 不沿用静态资源的缓存策略。</td>
+</tr>
+<tr>
+<td align="left">传输与调度</td>
+<td align="left">适用时直接传输 gzip 压缩内容；项目配置已启用 Smart Placement。</td>
+</tr>
+</tbody></table></div>
+<details>
+<summary><strong>怎么看视频里的「64×」？</strong></summary>
+
+<p>这是 v2.4 在模拟源站往返延迟 150 ms 时记录的<strong>单个静态资源缓存命中</strong>结果，不是整站加速倍数。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">原项目测试场景</th>
+<th align="right">未命中</th>
+<th align="right">命中</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">单个静态资源</td>
+<td align="right">153.8 ms</td>
+<td align="right">2.4 ms</td>
+</tr>
+<tr>
+<td align="left">页面及 5 个资源</td>
+<td align="right">205–295 ms</td>
+<td align="right">50–53 ms</td>
+</tr>
+</tbody></table></div>
+<p>实际结果会随区域、网络、缓存状态与源站响应变化。</p>
+</details>
+
+<h2 id="兼容性说明">兼容性说明</h2>
+<p>以下是原项目 v2.1 的观察记录，并非当前可用性保证。站点更新、浏览器策略和服务商限制都可能改变结果。</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">站点或场景</th>
+<th align="left">当时的表现</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">Wikipedia</td>
+<td align="left">文章、图片和跨语言链接基本可用；可能遇到限流。</td>
+</tr>
+<tr>
+<td align="left">GitHub</td>
+<td align="left">仓库和 Issue 页面可以正常浏览。</td>
+</tr>
+<tr>
+<td align="left">Google</td>
+<td align="left">首页可显示，搜索结果可能要求额外验证。</td>
+</tr>
+<tr>
+<td align="left">YouTube</td>
+<td align="left">首页基本可用，视频播放受地区及服务策略影响。</td>
+</tr>
+</tbody></table></div>
+<p>对动态模块、Web Worker、第三方脚本和大型页面的处理并不完整。部分资源可能直接连接原站，或导致页面显示异常。遇到访问限制，请遵守目标网站的规则。</p>
+<h2 id="安全与限制">安全与限制</h2>
+<blockquote>
+<p><strong>不要通过代理登录银行、支付、邮箱等敏感账号。</strong> 代理服务能够读取经过它的请求和响应内容。访问密码只限制谁能使用该服务，不会让代理本身看不到数据。</p>
+</blockquote>
+<ul>
+<li>只使用自己管理或明确受信任的实例。不要把它当作匿名工具、VPN 或浏览器沙箱。</li>
+<li>全程使用 HTTPS，不要公开分享实例地址或复用其他账号的密码。更换密码后请重新验证访问保护。</li>
+<li>Workers 免费计划当前每天有 100,000 次请求额度。一个页面可能产生多次请求，高清视频和复杂站点也可能触及平台限制。</li>
+<li>仅用于学习、开发调试和经授权的合法用途。使用者须遵守当地法律、<a href="https://www.cloudflare.com/terms/">Cloudflare 服务条款</a>及目标站点规则，并自行承担使用责任。</li>
+</ul>
+<h2 id="更新日志">更新日志</h2>
+<p><strong>v2.6</strong> · 以根路径加完整网址作为主要入口，保留旧链接兼容性，改进页面跳转、动态内容和脚本加载的处理。</p>
+<details>
+<summary><strong>查看 v2.1 – v2.5 的主要变化</strong></summary>
+
+<div class="table"><table>
+<thead>
+<tr>
+<th align="left">版本</th>
+<th align="left">变化</th>
+</tr>
+</thead>
+<tbody><tr>
+<td align="left">v2.5</td>
+<td align="left">加入可选的访问密码、请求分级处理与 URL 规范化。</td>
+</tr>
+<tr>
+<td align="left">v2.4</td>
+<td align="left">增加 Cache API、缓存命中标记和 gzip 直传。</td>
+</tr>
+<tr>
+<td align="left">v2.3</td>
+<td align="left">优化浏览器缓存、静态资源识别及 Worker 调度。</td>
+</tr>
+<tr>
+<td align="left">v2.2</td>
+<td align="left">修复根路径无法返回首页的问题，新增「继续上次访问」。</td>
+</tr>
+<tr>
+<td align="left">v2.1</td>
+<td align="left">改进多域名页面、实时连接及常用站点的兼容性。</td>
+</tr>
+</tbody></table></div>
+</details>
+
+<h2 id="开源协议">开源协议</h2>
+<p>本项目采用 <a href="./LICENSE">MIT License</a> 开源。Copyright © 2026 MOX。</p>
+<p><a href="https://github.com/ljy969/Cloudflare-Web-Proxy-Pro">GitHub 仓库</a> · <a href="https://github.com/ljy969/Cloudflare-Web-Proxy-Pro/issues">反馈问题</a> · <a href="#cloudflare-web-proxy-pro">返回顶部</a></p>
+<hr>
+<h2 id="english-summary">English Summary</h2>
+<p><strong>Cloudflare Web Proxy Pro</strong> is a serverless web proxy built on Cloudflare Workers. Its browser-based home page accepts a URL and opens the requested site. The project includes HTML and CSS link handling, WebSocket support, layered static asset caching and optional password protection.</p>
+<p><a href="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4">Watch the 47-second demo</a> · <a href="./src/Cloudflare%20Web%20Proxy%20Pro%20%E6%98%AF%E4%B8%80%E4%B8%AA%E5%9F%BA%E4%BA%8E%20Cloudflare%20Workers%20%E7%9A%84%E5%85%8D%E8%B4%B9%E3%80%81%E6%97%A0%E6%9C%8D.mp4">Local MP4</a> · <a href="./docs/preview.png">Screenshot</a> · <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B">Quick start</a> · <a href="./LICENSE">MIT license</a></p>
+<p>Deploy from the Workers dashboard or use Wrangler. Set <code>PASSWORD</code> as a Worker secret before sharing your instance. Use only trusted infrastructure for authorized browsing. The proxy can read traffic; never use it for sensitive accounts. Some dynamic sites and media streams may not work.</p>
+</main></body></html>
