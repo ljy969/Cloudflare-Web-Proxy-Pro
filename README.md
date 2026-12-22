@@ -186,6 +186,11 @@ https://proxy.example.org/https://example.com/
 
 </details>
 
+## 扩展（Extensions）
+
+- [extensions/cfvault](./extensions/cfvault/README.md) — **CF Vault**：同一 Cloudflare 账号下的「文件托管 + JSON 文档数据库」一体化服务（Pages/Workers + KV + D1）。数值权限（0-7）+ 所属范围、在线管理台、CORS API、R2 自动适配。
+
+
 ## 开源协议
 
 本项目采用 [MIT License](./LICENSE) 开源。Copyright © 2026 MOX。
