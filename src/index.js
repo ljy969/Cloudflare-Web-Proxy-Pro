@@ -133,6 +133,11 @@ const LOC_SUBS = [
   [/(?<![.\w$'"])location\.replace\(/g, '__wpLocation.replace('],
   [/(?<![.\w$'"])location\.assign\(/g, '__wpLocation.assign('],
   [/(?<![.\w$'"])location\s*=(?![=>])/g, '__wpLocation ='],
+  // v2.7 裸别名、其它成员以及 parent/top/self.location（同样不误伤 obj.location）
+  [/(?<![.\w$'"])(?:window\.)?(?:parent|top|self)\.location\b/g, '__wpLocation'],
+  [/([=(:,?]\s*)location(?=\s*[;,)\]}])/g, '$1__wpLocation'],
+  [/\breturn\s+location(?=\s*[;,)\]}])/g, 'return __wpLocation'],
+  [/(?<![.\w$'"])location\.(?=[A-Za-z_$])/g, '__wpLocation.'],
 ];
 
 // v2.4 显式边缘缓存（Cache API）参数
